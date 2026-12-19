@@ -6,12 +6,13 @@ import {
   StrictCropTracker
 } from '../detection/margin-tracker.js';
 import { attachWebGpuSession } from '../webgpu/session.js';
+import { DarkSceneDamper } from './dark-scene.js';
 import { FadeMaskCache } from './fade-mask.js';
+import { WebGlRadialRenderer } from './webgl-radial.js';
 
 const PROBE_WIDTH = 256;
 const PROBE_HEIGHT = 144;
 const MAX_ZOOM_LAYERS = 160;
-const TEMPORAL_TAU_MS = 140;
 
 function restoreInlineStyle(element, savedValue) {
   if (savedValue === null) {
@@ -48,11 +49,16 @@ export class AmbilightEngine {
     this._ctx = this._canvas.getContext('2d', { alpha: true });
 
     this._fadeMask = new FadeMaskCache();
+    this._darkDamper = new DarkSceneDamper();
+    this._webglRenderer = this._config.gpuRadialRenderer ? new WebGlRadialRenderer() : null;
 
     this._snapshot = document.createElement('canvas');
     this._snapshot.width = PROBE_WIDTH;
     this._snapshot.height = PROBE_HEIGHT;
-    this._snapCtx = this._snapshot.getContext('2d', { alpha: false });
+    this._snapCtx = this._snapshot.getContext('2d', {
+      alpha: false,
+      willReadFrequently: true
+    });
 
     // En mode WebGPU, les pixels 256x144 sont lus directement depuis la session GPU.
     this._barProbe = this._isGPU ? null : document.createElement('canvas');
@@ -83,6 +89,8 @@ export class AmbilightEngine {
 
     this._rafId = 0;
     this._lastFrameAt = -Infinity;
+    this._lastFpsSampleAt = 0;
+    this._measuredFps = 0;
     this._warnedCapture = false;
     this._snapshotReady = false;
     this._snapshotSequence = -1;
@@ -113,6 +121,26 @@ export class AmbilightEngine {
 
   get sourceType() {
     return this._isGPU ? 'WebGPU' : 'HTML5';
+  }
+
+  get rendererMode() {
+    return this._config.gpuRadialRenderer && this._webglRenderer?.available
+      ? 'WebGL2'
+      : 'Canvas2D';
+  }
+
+  get measuredFps() {
+    return Math.round(this._measuredFps);
+  }
+
+  get sourceDimensions() {
+    const width = this._inputWidth();
+    const height = this._inputHeight();
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
+  get darkSceneGain() {
+    return Number(this._darkDamper.gain.toFixed(2));
   }
 
   get captureHealthy() {
@@ -628,9 +656,10 @@ export class AmbilightEngine {
       if (snapshotUpdated) {
         const fresh = !this._snapshotReady || cropKey !== this._snapshotCropKey;
         const dt = Math.max(16, now - this._snapshotUpdatedAt);
+        const tau = Math.max(20, Number(this._config.smoothingMs) || 140);
         this._snapCtx.globalAlpha = fresh
           ? 1
-          : clamp(1 - Math.exp(-dt / TEMPORAL_TAU_MS), 0.08, 0.85);
+          : clamp(1 - Math.exp(-dt / tau), 0.05, 0.9);
         this._snapCtx.drawImage(
           this._frameSource(),
           sourceX,
@@ -649,6 +678,28 @@ export class AmbilightEngine {
         this._snapshotUpdatedAt = now;
       }
 
+      let darkGain = 1;
+      if (this._config.darkSceneDampening) {
+        let lumaPixels = null;
+        if (this._isGPU && this._gpuSession?.pixels) {
+          lumaPixels = this._gpuSession.pixels;
+        } else {
+          try {
+            lumaPixels = this._snapCtx.getImageData(
+              0,
+              0,
+              this._snapshot.width,
+              this._snapshot.height
+            ).data;
+          } catch {
+            lumaPixels = null;
+          }
+        }
+        darkGain = this._darkDamper.update(lumaPixels, true, this._config.smoothingMs, now);
+      } else {
+        this._darkDamper.update(null, false, this._config.smoothingMs, now);
+      }
+
       const cw = this._canvas.width;
       const ch = this._canvas.height;
       const totalW = this._viewW + 2 * this._padCss;
@@ -665,6 +716,8 @@ export class AmbilightEngine {
         ? (this._padCss + actualBox.top + actualBox.height / 2) * scaleY
         : ch / 2;
 
+      const useWebGl = Boolean(this._config.gpuRadialRenderer && this._webglRenderer?.available);
+
       const drawKey = [
         newSequence,
         cropKey,
@@ -676,7 +729,9 @@ export class AmbilightEngine {
         cy.toFixed(1),
         this._config.step,
         this._config.spread,
-        this._fadeMask.key
+        this._fadeMask.key,
+        darkGain.toFixed(3),
+        useWebGl ? 'gl' : '2d'
       ].join('|');
 
       // En mode WebGPU, eviter de redessiner toutes les couches si l'image n'a pas change.
@@ -685,28 +740,93 @@ export class AmbilightEngine {
       }
       this._lastDrawKey = drawKey;
 
-      this._ctx.imageSmoothingEnabled = true;
-      this._ctx.imageSmoothingQuality = 'high';
+      const viewportLeft = this._padCss * scaleX;
+      const viewportRight = (this._padCss + this._viewW) * scaleX;
+      const leftEdge = actualBox
+        ? (this._padCss + actualBox.left) * scaleX
+        : (this._padCss + (this._viewW - this._videoW) / 2) * scaleX;
+      const rightEdge = actualBox
+        ? (this._padCss + actualBox.right) * scaleX
+        : (this._padCss + (this._viewW + this._videoW) / 2) * scaleX;
 
-      if (this._isGPU) {
-        this._ctx.clearRect(0, 0, cw, ch);
+      let renderedWithGl = false;
+      if (useWebGl) {
+        renderedWithGl = this._webglRenderer.render({
+          snapshot: this._snapshot,
+          width: cw,
+          height: ch,
+          cx,
+          cy,
+          boxW,
+          boxH,
+          leftEdge,
+          rightEdge,
+          viewportLeft,
+          viewportRight,
+          fadeStart: this._config.fadeStart,
+          fadeEnd: this._config.fadeEnd,
+          fadePower: this._config.fadePower,
+          fadeStrength: this._config.fadeStrength,
+          opacity: darkGain,
+          opaqueBg: !this._isGPU
+        });
+      }
+
+      if (renderedWithGl) {
+        this._ctx.imageSmoothingEnabled = true;
+        this._ctx.imageSmoothingQuality = 'high';
+        if (this._isGPU) {
+          this._ctx.clearRect(0, 0, cw, ch);
+        }
+        this._ctx.drawImage(this._webglRenderer.canvas, 0, 0, cw, ch);
       } else {
-        this._ctx.fillStyle = '#050505';
-        this._ctx.fillRect(0, 0, cw, ch);
+        this._ctx.imageSmoothingEnabled = true;
+        this._ctx.imageSmoothingQuality = 'high';
+
+        if (this._isGPU) {
+          this._ctx.clearRect(0, 0, cw, ch);
+        } else {
+          this._ctx.fillStyle = '#050505';
+          this._ctx.fillRect(0, 0, cw, ch);
+        }
+
+        const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
+        const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
+        const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
+
+        for (let i = count; i >= 0; i--) {
+          const scale = 1 + ((maxScale - 1) * i) / Math.max(1, count);
+          const w = boxW * scale;
+          const h = boxH * scale;
+          this._ctx.drawImage(this._snapshot, cx - w / 2, cy - h / 2, w, h);
+        }
+
+        this._fadeMask.apply(this._ctx, cw, ch);
+
+        if (darkGain < 0.999) {
+          if (this._isGPU) {
+            this._ctx.globalCompositeOperation = 'destination-in';
+            this._ctx.fillStyle = `rgba(255, 255, 255, ${darkGain.toFixed(3)})`;
+            this._ctx.fillRect(0, 0, cw, ch);
+            this._ctx.globalCompositeOperation = 'source-over';
+          } else {
+            this._ctx.fillStyle = `rgba(5, 5, 5, ${(1 - darkGain).toFixed(3)})`;
+            this._ctx.fillRect(0, 0, cw, ch);
+          }
+        }
       }
 
-      const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
-      const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
-      const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
-
-      for (let i = count; i >= 0; i--) {
-        const scale = 1 + ((maxScale - 1) * i) / Math.max(1, count);
-        const w = boxW * scale;
-        const h = boxH * scale;
-        this._ctx.drawImage(this._snapshot, cx - w / 2, cy - h / 2, w, h);
+      if (this._lastFpsSampleAt > 0) {
+        const frameDt = now - this._lastFpsSampleAt;
+        if (frameDt > 1 && frameDt < 2000) {
+          const instFps = 1000 / frameDt;
+          this._measuredFps = this._measuredFps
+            ? this._measuredFps * 0.85 + instFps * 0.15
+            : instFps;
+        }
       }
+      this._lastFpsSampleAt = now;
 
-      this._fadeMask.apply(this._ctx, cw, ch);
       this._haloVersion++;
     } catch (error) {
       this._ctx.globalCompositeOperation = 'source-over';
@@ -742,10 +862,23 @@ export class AmbilightEngine {
     this.refresh();
   }
 
+  rescanBars() {
+    if (this._destroyed) return;
+    this._gpuMarginTracker.reset();
+    this._handleSeeked();
+  }
+
   applyConfig(nextConfig) {
     if (this._destroyed) return;
     const prev = this._config;
     this._config = { ...nextConfig };
+
+    if (this._config.gpuRadialRenderer && !this._webglRenderer) {
+      this._webglRenderer = new WebGlRadialRenderer();
+    } else if (!this._config.gpuRadialRenderer && this._webglRenderer) {
+      this._webglRenderer.destroy();
+      this._webglRenderer = null;
+    }
 
     if (this._gpuSession) {
       this._gpuSession.setTargetFps(this._config.fps);
@@ -797,6 +930,8 @@ export class AmbilightEngine {
     }
 
     this._resizeObserver?.disconnect();
+    this._webglRenderer?.destroy();
+    this._webglRenderer = null;
     this._gpuSession?.destroy();
     this._canvas.remove();
 

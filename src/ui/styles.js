@@ -67,6 +67,35 @@ export const UI_STYLES = `
   text-align: left;
   pointer-events: auto;
   isolation: isolate;
+  transition: opacity 0.14s ease;
+}
+
+#ja-preferences.ja-adjusting {
+  opacity: 0.38;
+}
+
+#ja-toast {
+  position: fixed;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(20, 22, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f5f5f5;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+#ja-toast.ja-toast-visible {
+  opacity: 1;
 }
 
 #ja-preferences,
@@ -492,10 +521,132 @@ export const UI_STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 11px 16px;
   border-top: 1px solid var(--ja-divider);
   background-color: var(--ja-surface);
+}
+
+#ja-preferences .ja-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ja-preferences .ja-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ja-preferences .ja-mode-badge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--ja-accent);
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.14);
+  white-space: nowrap;
+}
+
+#ja-preferences .ja-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+#ja-preferences .ja-chip {
+  border: 1px solid var(--ja-divider);
+  border-radius: 8px;
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.03);
+  color: var(--ja-text);
+  padding: 7px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+#ja-preferences .ja-chip:hover {
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.09);
+}
+
+#ja-preferences .ja-chip[aria-pressed="true"] {
+  border-color: var(--ja-accent);
+  color: var(--ja-accent);
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.15);
+}
+
+#ja-preferences .ja-bars-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 10px;
+}
+
+#ja-preferences .ja-mini-btn {
+  border: 1px solid var(--ja-divider);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ja-text);
+  padding: 5px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+#ja-preferences .ja-mini-btn:hover {
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.08);
+}
+
+#ja-preferences .ja-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px;
+  margin: 8px 0 10px;
+  border: 1px solid var(--ja-divider);
+  border-radius: 9px;
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.025);
+}
+
+#ja-preferences .ja-preview-frame {
+  position: relative;
+  width: 68px;
+  height: 38px;
+  flex: 0 0 68px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.25);
+  border: 1px solid var(--ja-divider);
+}
+
+#ja-preferences .ja-preview-video {
+  position: absolute;
+  inset: 0;
+  background: rgba(20, 24, 30, 0.92);
+  border: 1px solid var(--ja-accent);
+}
+
+#ja-preferences .ja-preview-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ja-muted);
+}
+
+#ja-preferences .ja-quick-formats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin: 8px 0 12px;
 }
 
 #ja-preferences .ja-saved {
@@ -550,6 +701,9 @@ export const UI_STYLES = `
 }
 
 @media (prefers-reduced-motion: reduce) {
+  #ja-preferences,
+  #ja-toast,
+  #ja-preferences .ja-chip,
   #ja-preferences .ja-switch,
   #ja-preferences .ja-switch::before {
     transition: none;

@@ -37,8 +37,8 @@ describe('schema', () => {
     assert.equal(result.resolution, 0.25);
     assert.equal(result.haloManualSidePx, 143);
     assert.equal(result.spread, FIXED_LIGHT.spread);
-    assert.equal(result.brightness, FIXED_LIGHT.brightness);
-    assert.equal(result.saturation, FIXED_LIGHT.saturation);
+    assert.equal(result.brightness, 1.8);
+    assert.equal(result.saturation, 0.5);
     assert.equal(result.enabled, true);
     assert.equal(result.removeBlackBars, false);
   });

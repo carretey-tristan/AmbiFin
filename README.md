@@ -4,25 +4,33 @@ Effet Ambilight pour le lecteur web de Jellyfin (HTML5 et WebGPU natif), conçu 
 
 ## Fonctionnalités
 
-- **Lecteur HTML5 (`<video>`)** : halo radial placé derrière la vidéo avec `clip-path` et transition douce optionnelle sur les bords gauche/droite.
+- **Lecteur HTML5 (`<video>`)** : halo radial placé derrière la vidéo avec `clip-path`, overscan anti-vignettage sur les bords et transition douce optionnelle gauche/droite.
 - **Lecteur WebGPU (`canvas.webgpuPlayerCanvas`)** : interception précoce de `GPUCanvasContext.prototype.configure` (`COPY_SRC`), capture GPU downscalée en `256x144` et composition directe sur la texture WebGPU du lecteur pour laisser les contrôles OSD natifs au-dessus.
+- **Rendu radial GPU (WebGL2)** : projection radiale continue en une seule passe shader (sans banding, plus légère sur GPU) avec repli automatique vers Canvas 2D.
 - **Détection des bandes noires** :
   - Marges WebGPU (verrouillées par résolution de surface).
-  - Bandes noires du halo (détection automatique stabilisée sur 9 s ou décalage manuel en pixels).
+  - Bandes noires du halo (détection automatique stabilisée sur 9 s, aperçu miniature en direct, bouton *Réanalyser*, formats rapides `2.39:1` / `16:9` / `4:3` et réglage manuel en pixels).
   - Recadrage strict optionnel des bandes horizontales et verticales de la vidéo.
-- **Fondu horizontal** : atténuation progressive sur les côtés gauche et droite sans assombrir le haut ni le bas.
-- **Interface intégrée à Jellyfin** : bouton ajouté dans la barre OSD native et panneau de réglages utilisant les variables de thème `--jf-palette-*`, avec sauvegarde automatique dans `localStorage`.
+- **Confort & réglages** : préréglages en 1 clic (*Cinéma*, *Doux*, *Immersif*, *Éco*), lissage temporel réglable, atténuation des scènes sombres (OLED), saturation/luminosité, transparence du panneau pendant l'ajustement d'un curseur, raccourci `Alt + A` avec notification et interface FR/EN automatique.
 
 ## Installation dans Jellyfin
 
+### Option 1 : Mise à jour automatique via URL (recommandé)
+1. Dans le plugin **JavaScript Injector**, cocher **Allow external script URLs**.
+2. Créer une entrée **AmbiFin** et coller ce lien dans **Script URL** (laisser *Load as module* décoché) :
+   ```text
+   https://cdn.jsdelivr.net/gh/carretey-tristan/AmbiFin@main/dist/AmbiFin.min.js
+   ```
+3. Sauvegarder puis actualiser Jellyfin (`Ctrl + F5`).
+
+### Option 2 : Script inline manuel
 1. Construire le bundle (ou récupérer directement le fichier généré dans `dist/`) :
    ```bash
    npm install
    npm run build
    ```
-2. Dans le tableau de bord Jellyfin, ouvrir le plugin **JavaScript Injector**.
-3. Créer un nouveau script activé et y coller le contenu de `dist/AmbiFin.min.js` (ou `dist/AmbiFin.js` pour une version lisible).
-4. Actualiser Jellyfin (nécessaire pour que le patch WebGPU `COPY_SRC` soit en place avant la création du lecteur).
+2. Dans **JavaScript Injector**, créer un script activé et coller le contenu de `dist/AmbiFin.min.js` (ou `dist/AmbiFin.js`).
+3. Actualiser Jellyfin (nécessaire pour que le patch WebGPU `COPY_SRC` soit en place avant la création du lecteur).
 
 ## Développement
 

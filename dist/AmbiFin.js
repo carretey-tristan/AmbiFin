@@ -7,19 +7,21 @@
   // src/config/schema.js
   var STORAGE_KEY = "jellyfin-ambilight-settings-v1";
   var FIXED_LIGHT = Object.freeze({
-    spread: 400,
-    brightness: 1,
-    saturation: 1
+    spread: 400
   });
   var DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     blur: 12.7,
+    smoothingMs: 140,
     spread: FIXED_LIGHT.spread,
     step: 0.015,
     fps: 30,
     resolution: 1,
-    saturation: FIXED_LIGHT.saturation,
-    brightness: FIXED_LIGHT.brightness,
+    saturation: 1,
+    brightness: 1,
+    darkSceneDampening: false,
+    gpuRadialRenderer: true,
+    shortcutEnabled: true,
     fadeStart: 0,
     fadeEnd: 1,
     fadePower: 0.15,
@@ -34,6 +36,7 @@
   });
   var SLIDER_FIELDS = Object.freeze([
     { key: "blur", label: "Flou", min: 0, max: 40, step: 0.1, unit: "%" },
+    { key: "smoothingMs", label: "Lissage temporel", min: 20, max: 400, step: 10, unit: " ms", integer: true },
     { key: "edgeBlendWidth", label: "Largeur de la transition", min: 10, max: 200, step: 5, unit: " px", integer: true },
     { key: "haloManualSidePx", label: "Décalage gauche / droite", min: 0, max: 800, step: 1, unit: " px", integer: true },
     { key: "haloManualTopPx", label: "Décalage haut / bas", min: 0, max: 500, step: 1, unit: " px", integer: true },
@@ -43,6 +46,8 @@
     { key: "fadeEnd", label: "Fin du fondu", min: 0.2, max: 1, step: 0.01, unit: "" },
     { key: "fps", label: "FPS Ambilight", min: 10, max: 60, step: 5, unit: "", integer: true },
     { key: "resolution", label: "Qualité de rendu", min: 0.25, max: 1, step: 0.05, unit: "×" },
+    { key: "saturation", label: "Saturation", min: 0.5, max: 2, step: 0.05, unit: "×" },
+    { key: "brightness", label: "Luminosité", min: 0.5, max: 1.8, step: 0.05, unit: "×" },
     { key: "step", label: "Espacement des zooms", min: 2e-3, max: 0.05, step: 1e-3, unit: "", decimals: 3 }
   ]);
   var FIELD_BY_KEY = Object.freeze(
@@ -50,6 +55,9 @@
   );
   var BOOLEAN_KEYS = Object.freeze([
     "enabled",
+    "darkSceneDampening",
+    "gpuRadialRenderer",
+    "shortcutEnabled",
     "edgeBlendEnabled",
     "removeBlackBars",
     "removeBlackSidebars",
@@ -1320,6 +1328,59 @@ struct Settings {
     }
   }
 
+  // src/engine/dark-scene.js
+  var DARK_LOW_LUMA = 6;
+  var DARK_HIGH_LUMA = 28;
+  function estimateAverageLuminance(pixels) {
+    if (!pixels || pixels.length < 4) return 255;
+    let total = 0;
+    let samples = 0;
+    for (let i = 0; i + 2 < pixels.length; i += 64) {
+      total += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
+      samples++;
+    }
+    return samples > 0 ? total / samples : 255;
+  }
+  function computeDarkSceneGain(avgLuminance) {
+    if (avgLuminance <= DARK_LOW_LUMA) return 0;
+    if (avgLuminance >= DARK_HIGH_LUMA) return 1;
+    const t = (avgLuminance - DARK_LOW_LUMA) / (DARK_HIGH_LUMA - DARK_LOW_LUMA);
+    return t * t * (3 - 2 * t);
+  }
+  var DarkSceneDamper = class {
+    constructor() {
+      this._currentGain = 1;
+      this._lastUpdateAt = 0;
+    }
+    get gain() {
+      return this._currentGain;
+    }
+    reset() {
+      this._currentGain = 1;
+      this._lastUpdateAt = 0;
+    }
+    update(pixels, enabled, smoothingMs, now) {
+      if (!enabled) {
+        this._currentGain = 1;
+        this._lastUpdateAt = now;
+        return 1;
+      }
+      const avg = estimateAverageLuminance(pixels);
+      const target = computeDarkSceneGain(avg);
+      if (!this._lastUpdateAt) {
+        this._currentGain = target;
+        this._lastUpdateAt = now;
+        return target;
+      }
+      const dt = Math.max(16, now - this._lastUpdateAt);
+      const tau = Math.max(40, Number(smoothingMs) || 140);
+      const alpha = clamp(1 - Math.exp(-dt / tau), 0.05, 0.85);
+      this._currentGain += (target - this._currentGain) * alpha;
+      this._lastUpdateAt = now;
+      return this._currentGain;
+    }
+  };
+
   // src/engine/fade-mask.js
   function computeHorizontalFadeRow(width, leftEdge, rightEdge, options) {
     const start = clamp(Number(options.fadeStart) || 0, 0, 0.95);
@@ -1405,11 +1466,222 @@ struct Settings {
     }
   };
 
+  // src/engine/webgl-radial.js
+  var VERTEX_SHADER_SRC = `#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 positions[3] = vec2[3](
+    vec2(-1.0, -1.0),
+    vec2(3.0, -1.0),
+    vec2(-1.0, 3.0)
+  );
+  vec2 p = positions[gl_VertexID];
+  gl_Position = vec4(p, 0.0, 1.0);
+  vUv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+}
+`;
+  var FRAGMENT_SHADER_SRC = `#version 300 es
+precision mediump float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTex;
+uniform vec2 uCanvasSize;
+uniform vec4 uBox;
+uniform vec4 uFadeBounds;
+uniform vec4 uFadeParams;
+uniform float uOpacity;
+uniform float uOpaqueBg;
+
+void main() {
+  vec2 pos = vUv * uCanvasSize;
+  vec2 halfBox = max(vec2(1.0), uBox.zw * 0.5);
+  vec2 delta = pos - uBox.xy;
+  float s = max(1.0, max(abs(delta.x) / halfBox.x, abs(delta.y) / halfBox.y));
+  vec2 sampleUv = clamp(vec2(0.5) + delta / (uBox.zw * s), 0.0, 1.0);
+  vec3 color = texture(uTex, sampleUv).rgb;
+
+  float leftEdge = uFadeBounds.x;
+  float rightEdge = uFadeBounds.y;
+  float leftSpace = leftEdge - uFadeBounds.z;
+  float rightSpace = uFadeBounds.w - rightEdge;
+  float dist = 0.0;
+  if (pos.x < leftEdge && leftSpace > 1.0) {
+    dist = clamp((leftEdge - pos.x) / leftSpace, 0.0, 1.0);
+  } else if (pos.x > rightEdge && rightSpace > 1.0) {
+    dist = clamp((pos.x - rightEdge) / rightSpace, 0.0, 1.0);
+  }
+
+  float start = uFadeParams.x;
+  float end = max(start + 0.01, uFadeParams.y);
+  float power = max(0.1, uFadeParams.z);
+  float strength = clamp(uFadeParams.w, 0.0, 1.0);
+  float t = clamp((dist - start) / (end - start), 0.0, 1.0);
+  float fadeAlpha = (1.0 - strength) + strength * pow(1.0 - t, power);
+  float alpha = clamp(fadeAlpha * uOpacity, 0.0, 1.0);
+
+  if (uOpaqueBg > 0.5) {
+    vec3 bg = vec3(5.0 / 255.0);
+    fragColor = vec4(mix(bg, color, alpha), 1.0);
+  } else {
+    fragColor = vec4(color * alpha, alpha);
+  }
+}
+`;
+  function compileShader(gl, type, source) {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+  var WebGlRadialRenderer = class {
+    constructor() {
+      this._canvas = document.createElement("canvas");
+      this._gl = this._canvas.getContext("webgl2", {
+        alpha: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: true,
+        powerPreference: "low-power"
+      });
+      this._available = false;
+      this._program = null;
+      this._texture = null;
+      this._uniforms = null;
+      if (this._gl) {
+        this._init();
+      }
+    }
+    get available() {
+      return this._available && Boolean(this._gl && !this._gl.isContextLost());
+    }
+    get canvas() {
+      return this._canvas;
+    }
+    _init() {
+      const gl = this._gl;
+      const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+      if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs);
+        if (fs) gl.deleteShader(fs);
+        return;
+      }
+      const program = gl.createProgram();
+      if (!program) return;
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        gl.deleteProgram(program);
+        return;
+      }
+      const texture = gl.createTexture();
+      if (!texture) {
+        gl.deleteProgram(program);
+        return;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      this._program = program;
+      this._texture = texture;
+      this._uniforms = {
+        uTex: gl.getUniformLocation(program, "uTex"),
+        uCanvasSize: gl.getUniformLocation(program, "uCanvasSize"),
+        uBox: gl.getUniformLocation(program, "uBox"),
+        uFadeBounds: gl.getUniformLocation(program, "uFadeBounds"),
+        uFadeParams: gl.getUniformLocation(program, "uFadeParams"),
+        uOpacity: gl.getUniformLocation(program, "uOpacity"),
+        uOpaqueBg: gl.getUniformLocation(program, "uOpaqueBg")
+      };
+      this._available = true;
+    }
+    render({
+      snapshot,
+      width,
+      height,
+      cx,
+      cy,
+      boxW,
+      boxH,
+      leftEdge,
+      rightEdge,
+      viewportLeft,
+      viewportRight,
+      fadeStart,
+      fadeEnd,
+      fadePower,
+      fadeStrength,
+      opacity,
+      opaqueBg
+    }) {
+      if (!this.available) return false;
+      const gl = this._gl;
+      const downScale = Math.min(1, 960 / Math.max(1, width));
+      const rw = Math.max(1, Math.round(width * downScale));
+      const rh = Math.max(1, Math.round(height * downScale));
+      if (this._canvas.width !== rw || this._canvas.height !== rh) {
+        this._canvas.width = rw;
+        this._canvas.height = rh;
+      }
+      gl.viewport(0, 0, rw, rh);
+      gl.useProgram(this._program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this._texture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, snapshot);
+      const sx = rw / Math.max(1, width);
+      const sy = rh / Math.max(1, height);
+      gl.uniform1i(this._uniforms.uTex, 0);
+      gl.uniform2f(this._uniforms.uCanvasSize, rw, rh);
+      gl.uniform4f(this._uniforms.uBox, cx * sx, cy * sy, boxW * sx, boxH * sy);
+      gl.uniform4f(
+        this._uniforms.uFadeBounds,
+        leftEdge * sx,
+        rightEdge * sx,
+        viewportLeft * sx,
+        viewportRight * sx
+      );
+      gl.uniform4f(
+        this._uniforms.uFadeParams,
+        clamp(Number(fadeStart) || 0, 0, 0.95),
+        clamp(Number(fadeEnd) || 0.94, 0.01, 1),
+        Math.max(0.1, Number(fadePower) || 1.5),
+        clamp(Number(fadeStrength) || 0, 0, 1)
+      );
+      gl.uniform1f(this._uniforms.uOpacity, clamp(opacity, 0, 1));
+      gl.uniform1f(this._uniforms.uOpaqueBg, opaqueBg ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return true;
+    }
+    destroy() {
+      if (this._gl) {
+        if (this._texture) this._gl.deleteTexture(this._texture);
+        if (this._program) this._gl.deleteProgram(this._program);
+        this._gl.getExtension("WEBGL_lose_context")?.loseContext();
+      }
+      this._available = false;
+      this._program = null;
+      this._texture = null;
+      this._gl = null;
+    }
+  };
+
   // src/engine/ambilight-engine.js
   var PROBE_WIDTH = 256;
   var PROBE_HEIGHT = 144;
   var MAX_ZOOM_LAYERS = 160;
-  var TEMPORAL_TAU_MS = 140;
   function restoreInlineStyle(element, savedValue) {
     if (savedValue === null) {
       element.removeAttribute("style");
@@ -1439,10 +1711,15 @@ struct Settings {
       this._canvas.id = "jellyfin-ambient";
       this._ctx = this._canvas.getContext("2d", { alpha: true });
       this._fadeMask = new FadeMaskCache();
+      this._darkDamper = new DarkSceneDamper();
+      this._webglRenderer = this._config.gpuRadialRenderer ? new WebGlRadialRenderer() : null;
       this._snapshot = document.createElement("canvas");
       this._snapshot.width = PROBE_WIDTH;
       this._snapshot.height = PROBE_HEIGHT;
-      this._snapCtx = this._snapshot.getContext("2d", { alpha: false });
+      this._snapCtx = this._snapshot.getContext("2d", {
+        alpha: false,
+        willReadFrequently: true
+      });
       this._barProbe = this._isGPU ? null : document.createElement("canvas");
       if (this._barProbe) {
         this._barProbe.width = PROBE_WIDTH;
@@ -1464,6 +1741,8 @@ struct Settings {
       this._haloInsetKey = "";
       this._rafId = 0;
       this._lastFrameAt = -Infinity;
+      this._lastFpsSampleAt = 0;
+      this._measuredFps = 0;
       this._warnedCapture = false;
       this._snapshotReady = false;
       this._snapshotSequence = -1;
@@ -1489,6 +1768,20 @@ struct Settings {
     }
     get sourceType() {
       return this._isGPU ? "WebGPU" : "HTML5";
+    }
+    get rendererMode() {
+      return this._config.gpuRadialRenderer && this._webglRenderer?.available ? "WebGL2" : "Canvas2D";
+    }
+    get measuredFps() {
+      return Math.round(this._measuredFps);
+    }
+    get sourceDimensions() {
+      const width = this._inputWidth();
+      const height = this._inputHeight();
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    get darkSceneGain() {
+      return Number(this._darkDamper.gain.toFixed(2));
     }
     get captureHealthy() {
       return this._isGPU ? Boolean(this._gpuSession?.healthy) : true;
@@ -1882,7 +2175,8 @@ struct Settings {
         if (snapshotUpdated) {
           const fresh = !this._snapshotReady || cropKey !== this._snapshotCropKey;
           const dt = Math.max(16, now - this._snapshotUpdatedAt);
-          this._snapCtx.globalAlpha = fresh ? 1 : clamp(1 - Math.exp(-dt / TEMPORAL_TAU_MS), 0.08, 0.85);
+          const tau = Math.max(20, Number(this._config.smoothingMs) || 140);
+          this._snapCtx.globalAlpha = fresh ? 1 : clamp(1 - Math.exp(-dt / tau), 0.05, 0.9);
           this._snapCtx.drawImage(
             this._frameSource(),
             sourceX,
@@ -1900,6 +2194,27 @@ struct Settings {
           this._snapshotCropKey = cropKey;
           this._snapshotUpdatedAt = now;
         }
+        let darkGain = 1;
+        if (this._config.darkSceneDampening) {
+          let lumaPixels = null;
+          if (this._isGPU && this._gpuSession?.pixels) {
+            lumaPixels = this._gpuSession.pixels;
+          } else {
+            try {
+              lumaPixels = this._snapCtx.getImageData(
+                0,
+                0,
+                this._snapshot.width,
+                this._snapshot.height
+              ).data;
+            } catch {
+              lumaPixels = null;
+            }
+          }
+          darkGain = this._darkDamper.update(lumaPixels, true, this._config.smoothingMs, now);
+        } else {
+          this._darkDamper.update(null, false, this._config.smoothingMs, now);
+        }
         const cw = this._canvas.width;
         const ch = this._canvas.height;
         const totalW = this._viewW + 2 * this._padCss;
@@ -1911,6 +2226,7 @@ struct Settings {
         const actualBox = this._isGPU ? this._gpuContentRect() : null;
         const cx = actualBox ? (this._padCss + actualBox.left + actualBox.width / 2) * scaleX : cw / 2;
         const cy = actualBox ? (this._padCss + actualBox.top + actualBox.height / 2) * scaleY : ch / 2;
+        const useWebGl = Boolean(this._config.gpuRadialRenderer && this._webglRenderer?.available);
         const drawKey = [
           newSequence,
           cropKey,
@@ -1922,30 +2238,86 @@ struct Settings {
           cy.toFixed(1),
           this._config.step,
           this._config.spread,
-          this._fadeMask.key
+          this._fadeMask.key,
+          darkGain.toFixed(3),
+          useWebGl ? "gl" : "2d"
         ].join("|");
         if (this._isGPU && !snapshotUpdated && drawKey === this._lastDrawKey) {
           return;
         }
         this._lastDrawKey = drawKey;
-        this._ctx.imageSmoothingEnabled = true;
-        this._ctx.imageSmoothingQuality = "high";
-        if (this._isGPU) {
-          this._ctx.clearRect(0, 0, cw, ch);
+        const viewportLeft = this._padCss * scaleX;
+        const viewportRight = (this._padCss + this._viewW) * scaleX;
+        const leftEdge = actualBox ? (this._padCss + actualBox.left) * scaleX : (this._padCss + (this._viewW - this._videoW) / 2) * scaleX;
+        const rightEdge = actualBox ? (this._padCss + actualBox.right) * scaleX : (this._padCss + (this._viewW + this._videoW) / 2) * scaleX;
+        let renderedWithGl = false;
+        if (useWebGl) {
+          renderedWithGl = this._webglRenderer.render({
+            snapshot: this._snapshot,
+            width: cw,
+            height: ch,
+            cx,
+            cy,
+            boxW,
+            boxH,
+            leftEdge,
+            rightEdge,
+            viewportLeft,
+            viewportRight,
+            fadeStart: this._config.fadeStart,
+            fadeEnd: this._config.fadeEnd,
+            fadePower: this._config.fadePower,
+            fadeStrength: this._config.fadeStrength,
+            opacity: darkGain,
+            opaqueBg: !this._isGPU
+          });
+        }
+        if (renderedWithGl) {
+          this._ctx.imageSmoothingEnabled = true;
+          this._ctx.imageSmoothingQuality = "high";
+          if (this._isGPU) {
+            this._ctx.clearRect(0, 0, cw, ch);
+          }
+          this._ctx.drawImage(this._webglRenderer.canvas, 0, 0, cw, ch);
         } else {
-          this._ctx.fillStyle = "#050505";
-          this._ctx.fillRect(0, 0, cw, ch);
+          this._ctx.imageSmoothingEnabled = true;
+          this._ctx.imageSmoothingQuality = "high";
+          if (this._isGPU) {
+            this._ctx.clearRect(0, 0, cw, ch);
+          } else {
+            this._ctx.fillStyle = "#050505";
+            this._ctx.fillRect(0, 0, cw, ch);
+          }
+          const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
+          const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
+          const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
+          for (let i = count; i >= 0; i--) {
+            const scale = 1 + (maxScale - 1) * i / Math.max(1, count);
+            const w = boxW * scale;
+            const h = boxH * scale;
+            this._ctx.drawImage(this._snapshot, cx - w / 2, cy - h / 2, w, h);
+          }
+          this._fadeMask.apply(this._ctx, cw, ch);
+          if (darkGain < 0.999) {
+            if (this._isGPU) {
+              this._ctx.globalCompositeOperation = "destination-in";
+              this._ctx.fillStyle = `rgba(255, 255, 255, ${darkGain.toFixed(3)})`;
+              this._ctx.fillRect(0, 0, cw, ch);
+              this._ctx.globalCompositeOperation = "source-over";
+            } else {
+              this._ctx.fillStyle = `rgba(5, 5, 5, ${(1 - darkGain).toFixed(3)})`;
+              this._ctx.fillRect(0, 0, cw, ch);
+            }
+          }
         }
-        const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
-        const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
-        const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
-        for (let i = count; i >= 0; i--) {
-          const scale = 1 + (maxScale - 1) * i / Math.max(1, count);
-          const w = boxW * scale;
-          const h = boxH * scale;
-          this._ctx.drawImage(this._snapshot, cx - w / 2, cy - h / 2, w, h);
+        if (this._lastFpsSampleAt > 0) {
+          const frameDt = now - this._lastFpsSampleAt;
+          if (frameDt > 1 && frameDt < 2e3) {
+            const instFps = 1e3 / frameDt;
+            this._measuredFps = this._measuredFps ? this._measuredFps * 0.85 + instFps * 0.15 : instFps;
+          }
         }
-        this._fadeMask.apply(this._ctx, cw, ch);
+        this._lastFpsSampleAt = now;
         this._haloVersion++;
       } catch (error) {
         this._ctx.globalCompositeOperation = "source-over";
@@ -1976,10 +2348,21 @@ struct Settings {
       }
       this.refresh();
     }
+    rescanBars() {
+      if (this._destroyed) return;
+      this._gpuMarginTracker.reset();
+      this._handleSeeked();
+    }
     applyConfig(nextConfig) {
       if (this._destroyed) return;
       const prev = this._config;
       this._config = { ...nextConfig };
+      if (this._config.gpuRadialRenderer && !this._webglRenderer) {
+        this._webglRenderer = new WebGlRadialRenderer();
+      } else if (!this._config.gpuRadialRenderer && this._webglRenderer) {
+        this._webglRenderer.destroy();
+        this._webglRenderer = null;
+      }
       if (this._gpuSession) {
         this._gpuSession.setTargetFps(this._config.fps);
       }
@@ -2021,6 +2404,8 @@ struct Settings {
         this._source.removeEventListener("seeked", this._onSeeked);
       }
       this._resizeObserver?.disconnect();
+      this._webglRenderer?.destroy();
+      this._webglRenderer = null;
       this._gpuSession?.destroy();
       this._canvas.remove();
       restoreInlineStyle(this._source, this._previousStyles.source);
@@ -2229,6 +2614,307 @@ struct Settings {
     return candidates[0] || null;
   }
 
+  // src/config/presets.js
+  var PRESETS = Object.freeze([
+    {
+      id: "cinema",
+      labelKey: "presetCinema",
+      values: {
+        blur: 13,
+        smoothingMs: 160,
+        fadeStart: 0,
+        fadeEnd: 1,
+        fadePower: 0.25,
+        fadeStrength: 0.9,
+        saturation: 1.05,
+        brightness: 1,
+        darkSceneDampening: true,
+        fps: 30,
+        resolution: 0.85,
+        step: 0.015
+      }
+    },
+    {
+      id: "soft",
+      labelKey: "presetSoft",
+      values: {
+        blur: 18,
+        smoothingMs: 220,
+        fadeStart: 0,
+        fadeEnd: 1,
+        fadePower: 0.45,
+        fadeStrength: 1,
+        saturation: 0.95,
+        brightness: 0.85,
+        darkSceneDampening: true,
+        fps: 25,
+        resolution: 0.7,
+        step: 0.02
+      }
+    },
+    {
+      id: "immersive",
+      labelKey: "presetImmersive",
+      values: {
+        blur: 10,
+        smoothingMs: 80,
+        fadeStart: 0,
+        fadeEnd: 1,
+        fadePower: 0.15,
+        fadeStrength: 0.75,
+        saturation: 1.25,
+        brightness: 1.15,
+        darkSceneDampening: false,
+        fps: 45,
+        resolution: 1,
+        step: 0.012
+      }
+    },
+    {
+      id: "eco",
+      labelKey: "presetEco",
+      values: {
+        blur: 14,
+        smoothingMs: 180,
+        fadeStart: 0,
+        fadeEnd: 1,
+        fadePower: 0.25,
+        fadeStrength: 1,
+        saturation: 1,
+        brightness: 1,
+        darkSceneDampening: false,
+        fps: 20,
+        resolution: 0.4,
+        step: 0.03
+      }
+    }
+  ]);
+  function presetMatches(preset, config) {
+    return Object.entries(preset.values).every(([key, value]) => {
+      if (typeof value === "boolean") return config[key] === value;
+      return Math.abs(Number(config[key]) - value) < 1e-3;
+    });
+  }
+  function findMatchingPreset(config) {
+    const found = PRESETS.find((preset) => presetMatches(preset, config));
+    return found ? found.id : null;
+  }
+  function computeQuickAspectOffsets(targetRatio, sourceWidth, sourceHeight) {
+    if (!targetRatio || !sourceWidth || !sourceHeight) {
+      return { haloManualSidePx: 0, haloManualTopPx: 0 };
+    }
+    const sourceRatio = sourceWidth / sourceHeight;
+    if (Math.abs(sourceRatio - targetRatio) < 0.03) {
+      return { haloManualSidePx: 0, haloManualTopPx: 0 };
+    }
+    if (targetRatio > sourceRatio) {
+      const activeHeight = sourceWidth / targetRatio;
+      const topPx = Math.max(0, Math.round((sourceHeight - activeHeight) / 2));
+      return { haloManualSidePx: 0, haloManualTopPx: Math.min(500, topPx) };
+    }
+    const activeWidth = sourceHeight * targetRatio;
+    const sidePx = Math.max(0, Math.round((sourceWidth - activeWidth) / 2));
+    return { haloManualSidePx: Math.min(800, sidePx), haloManualTopPx: 0 };
+  }
+
+  // src/i18n.js
+  var TRANSLATIONS = {
+    fr: {
+      title: "Ambilight",
+      caption: "Paramètres du lecteur",
+      closeAria: "Fermer les paramètres",
+      btnAria: "Paramètres Ambilight",
+      btnEnabled: "Ambilight activé (paramètres)",
+      btnDisabled: "Ambilight désactivé (paramètres)",
+      masterTitle: "Activer l'Ambilight",
+      masterSub: "Crée un halo lumineux autour de la vidéo",
+      tabLight: "Lumière",
+      tabVideo: "Vidéo",
+      tabAdvanced: "Avancé",
+      tabsAria: "Catégories de paramètres",
+      lightIntro: "Règle la douceur, la réactivité et la diffusion de la lumière.",
+      presetsTitle: "Préréglages",
+      presetCinema: "Cinéma",
+      presetSoft: "Doux",
+      presetImmersive: "Immersif",
+      presetEco: "Éco",
+      lightingTitle: "Éclairage",
+      lightingCaption: "Halo et réactivité",
+      darkDampTitle: "Atténuer les scènes noires",
+      darkDampSub: "Évite un halo grisâtre sur les fondus au noir (OLED)",
+      fadeTitle: "Fondu horizontal",
+      fadeCaption: "Atténuation vers les côtés",
+      fadeHelp: "Le fondu agit à gauche et à droite, jamais en haut ou en bas.",
+      videoIntro: "Ajuste les bords du halo sans déformer le film.",
+      edgeTitle: "Jonction avec la vidéo",
+      edgeToggleTitle: "Transition douce",
+      edgeToggleSub: "Adoucit les bords gauche et droit",
+      barsTitle: "Bandes noires du halo",
+      barsCaption: "Détection ou ajustement manuel",
+      autoDetectTitle: "Détection automatique",
+      autoDetectSub: "Attend 9 s de bandes stables",
+      rescanBtn: "Réanalyser",
+      rescanToast: "Nouvelle analyse des bandes lancée",
+      quickFormatLabel: "Format rapide",
+      quickAuto: "Auto (0 px)",
+      manualHint: "À 0 px, l'automatique choisit le décalage. Une valeur manuelle prend la priorité.",
+      manualHelp: "Les valeurs déplacent le bord du halo vers le centre de l'image, sans bande colorée ajoutée.",
+      optionalCropSummary: "Options supplémentaires de recadrage vidéo",
+      optionalCropHelp: "À utiliser seulement si tu veux également recadrer l'image visible.",
+      cropHorizontal: "Bandes horizontales",
+      cropVertical: "Bandes verticales",
+      advancedIntro: "Paramètres techniques et réglages colorimétriques du halo.",
+      perfTitle: "Performance",
+      perfCaption: "Rendu, fluidité et résolution",
+      gpuRadialTitle: "Rendu radial GPU (WebGL2)",
+      gpuRadialSub: "Plus fluide et sans bandes, repli 2D automatique",
+      colorsTitle: "Couleurs",
+      colorsCaption: "Saturation et luminosité",
+      projectionTitle: "Projection 2D",
+      projectionHelp: "Utilisé uniquement si le rendu radial GPU est désactivé.",
+      shortcutTitle: "Raccourci clavier",
+      shortcutToggleTitle: "Basculer avec Alt + A",
+      shortcutToggleSub: "Active ou coupe l'Ambilight sans ouvrir le panneau",
+      savedNotice: "Enregistré automatiquement",
+      copyDiagBtn: "Copier diag",
+      copyDiagOk: "Diagnostic copié",
+      copyDiagErr: "Copie impossible",
+      resetBtn: "Réinitialiser",
+      toastEnabled: "Ambilight activé",
+      toastDisabled: "Ambilight désactivé",
+      badgeIdle: "Inactif",
+      statusEnableFirst: "Activer Ambilight pour analyser",
+      statusDisabled: "Détection désactivée",
+      statusNoVideo: "Source vidéo introuvable dans le lecteur",
+      statusNoReady: "Aucune vidéo HTML5 prête ({ready}/{total})",
+      statusEngineError: "Erreur moteur : {error}",
+      statusInit: "Initialisation du moteur Ambilight...",
+      statusAnalyzing: "Analyse en cours",
+      previewWaiting: "En attente de lecture",
+      field_blur: "Flou",
+      field_smoothingMs: "Lissage temporel",
+      field_edgeBlendWidth: "Largeur de la transition",
+      field_haloManualSidePx: "Décalage gauche / droite",
+      field_haloManualTopPx: "Décalage haut / bas",
+      field_fadePower: "Progressivité du fondu",
+      field_fadeStrength: "Intensité du fondu",
+      field_fadeStart: "Début du fondu",
+      field_fadeEnd: "Fin du fondu",
+      field_fps: "FPS Ambilight",
+      field_resolution: "Qualité de rendu",
+      field_saturation: "Saturation",
+      field_brightness: "Luminosité",
+      field_step: "Espacement des zooms",
+      ariaSidePx: "Décalage gauche droite en pixels",
+      ariaTopPx: "Décalage haut bas en pixels"
+    },
+    en: {
+      title: "Ambilight",
+      caption: "Player settings",
+      closeAria: "Close settings",
+      btnAria: "Ambilight settings",
+      btnEnabled: "Ambilight enabled (settings)",
+      btnDisabled: "Ambilight disabled (settings)",
+      masterTitle: "Enable Ambilight",
+      masterSub: "Projects ambient light around the video",
+      tabLight: "Light",
+      tabVideo: "Video",
+      tabAdvanced: "Advanced",
+      tabsAria: "Settings categories",
+      lightIntro: "Adjust blur, responsiveness and light falloff.",
+      presetsTitle: "Presets",
+      presetCinema: "Cinema",
+      presetSoft: "Soft",
+      presetImmersive: "Immersive",
+      presetEco: "Eco",
+      lightingTitle: "Lighting",
+      lightingCaption: "Halo and responsiveness",
+      darkDampTitle: "Dim dark scenes",
+      darkDampSub: "Avoids a grayish glow during fade-to-black (OLED)",
+      fadeTitle: "Horizontal fade",
+      fadeCaption: "Side attenuation",
+      fadeHelp: "Fade applies to the left and right sides only, never top or bottom.",
+      videoIntro: "Tune halo boundaries without distorting the movie.",
+      edgeTitle: "Video edge blend",
+      edgeToggleTitle: "Soft transition",
+      edgeToggleSub: "Blends the left and right edges smoothly",
+      barsTitle: "Halo black bars",
+      barsCaption: "Auto detection or manual offset",
+      autoDetectTitle: "Auto detection",
+      autoDetectSub: "Waits 9 s of stable black bars",
+      rescanBtn: "Rescan",
+      rescanToast: "Rescanning black bars",
+      quickFormatLabel: "Quick aspect",
+      quickAuto: "Auto (0 px)",
+      manualHint: "At 0 px, auto detection picks the offset. A manual value takes priority.",
+      manualHelp: "Values move the halo edge inward without adding colored strips.",
+      optionalCropSummary: "Additional video cropping options",
+      optionalCropHelp: "Only enable if you also want to crop the visible video frame.",
+      cropHorizontal: "Horizontal bars",
+      cropVertical: "Vertical bars",
+      advancedIntro: "Technical rendering and color tuning options.",
+      perfTitle: "Performance",
+      perfCaption: "Renderer, framerate and resolution",
+      gpuRadialTitle: "GPU radial renderer (WebGL2)",
+      gpuRadialSub: "Smoother and band-free, automatic 2D fallback",
+      colorsTitle: "Colors",
+      colorsCaption: "Saturation and brightness",
+      projectionTitle: "2D projection",
+      projectionHelp: "Only used when the GPU radial renderer is disabled.",
+      shortcutTitle: "Keyboard shortcut",
+      shortcutToggleTitle: "Toggle with Alt + A",
+      shortcutToggleSub: "Turn Ambilight on or off without opening the panel",
+      savedNotice: "Saved automatically",
+      copyDiagBtn: "Copy diag",
+      copyDiagOk: "Diagnostic copied",
+      copyDiagErr: "Copy failed",
+      resetBtn: "Reset",
+      toastEnabled: "Ambilight enabled",
+      toastDisabled: "Ambilight disabled",
+      badgeIdle: "Idle",
+      statusEnableFirst: "Enable Ambilight to analyze",
+      statusDisabled: "Detection disabled",
+      statusNoVideo: "No video source found in player",
+      statusNoReady: "No ready HTML5 video ({ready}/{total})",
+      statusEngineError: "Engine error: {error}",
+      statusInit: "Initializing Ambilight engine...",
+      statusAnalyzing: "Analyzing",
+      previewWaiting: "Waiting for playback",
+      field_blur: "Blur",
+      field_smoothingMs: "Temporal smoothing",
+      field_edgeBlendWidth: "Transition width",
+      field_haloManualSidePx: "Left / right offset",
+      field_haloManualTopPx: "Top / bottom offset",
+      field_fadePower: "Fade curve",
+      field_fadeStrength: "Fade strength",
+      field_fadeStart: "Fade start",
+      field_fadeEnd: "Fade end",
+      field_fps: "Ambilight FPS",
+      field_resolution: "Render quality",
+      field_saturation: "Saturation",
+      field_brightness: "Brightness",
+      field_step: "Zoom spacing",
+      ariaSidePx: "Left and right offset in pixels",
+      ariaTopPx: "Top and bottom offset in pixels"
+    }
+  };
+  function detectLocale(langHint) {
+    const raw = langHint || (typeof document !== "undefined" ? document.documentElement?.lang : "") || (typeof navigator !== "undefined" ? navigator.language : "") || "fr";
+    return String(raw).toLowerCase().startsWith("fr") ? "fr" : "en";
+  }
+  function createTranslator(locale = detectLocale()) {
+    const dict = TRANSLATIONS[locale] || TRANSLATIONS.fr;
+    return function t(key, params) {
+      let text = dict[key] ?? TRANSLATIONS.fr[key] ?? key;
+      if (params) {
+        for (const [k, v] of Object.entries(params)) {
+          text = text.replace(`{${k}}`, String(v));
+        }
+      }
+      return text;
+    };
+  }
+
   // src/ui/styles.js
   var STYLE_ELEMENT_ID = "ja-native-osd-styles";
   var UI_STYLES = `
@@ -2298,6 +2984,35 @@ struct Settings {
   text-align: left;
   pointer-events: auto;
   isolation: isolate;
+  transition: opacity 0.14s ease;
+}
+
+#ja-preferences.ja-adjusting {
+  opacity: 0.38;
+}
+
+#ja-toast {
+  position: fixed;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(20, 22, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f5f5f5;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+#ja-toast.ja-toast-visible {
+  opacity: 1;
 }
 
 #ja-preferences,
@@ -2723,10 +3438,132 @@ struct Settings {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 11px 16px;
   border-top: 1px solid var(--ja-divider);
   background-color: var(--ja-surface);
+}
+
+#ja-preferences .ja-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ja-preferences .ja-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ja-preferences .ja-mode-badge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--ja-accent);
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.14);
+  white-space: nowrap;
+}
+
+#ja-preferences .ja-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+#ja-preferences .ja-chip {
+  border: 1px solid var(--ja-divider);
+  border-radius: 8px;
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.03);
+  color: var(--ja-text);
+  padding: 7px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+#ja-preferences .ja-chip:hover {
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.09);
+}
+
+#ja-preferences .ja-chip[aria-pressed="true"] {
+  border-color: var(--ja-accent);
+  color: var(--ja-accent);
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.15);
+}
+
+#ja-preferences .ja-bars-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0 10px;
+}
+
+#ja-preferences .ja-mini-btn {
+  border: 1px solid var(--ja-divider);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ja-text);
+  padding: 5px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+#ja-preferences .ja-mini-btn:hover {
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.08);
+}
+
+#ja-preferences .ja-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px;
+  margin: 8px 0 10px;
+  border: 1px solid var(--ja-divider);
+  border-radius: 9px;
+  background: rgba(var(--jf-palette-text-primaryChannel, 255 255 255) / 0.025);
+}
+
+#ja-preferences .ja-preview-frame {
+  position: relative;
+  width: 68px;
+  height: 38px;
+  flex: 0 0 68px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(var(--jf-palette-primary-mainChannel, 0 164 220) / 0.25);
+  border: 1px solid var(--ja-divider);
+}
+
+#ja-preferences .ja-preview-video {
+  position: absolute;
+  inset: 0;
+  background: rgba(20, 24, 30, 0.92);
+  border: 1px solid var(--ja-accent);
+}
+
+#ja-preferences .ja-preview-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ja-muted);
+}
+
+#ja-preferences .ja-quick-formats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin: 8px 0 12px;
 }
 
 #ja-preferences .ja-saved {
@@ -2781,6 +3618,9 @@ struct Settings {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  #ja-preferences,
+  #ja-toast,
+  #ja-preferences .ja-chip,
   #ja-preferences .ja-switch,
   #ja-preferences .ja-switch::before {
     transition: none;
@@ -2788,52 +3628,67 @@ struct Settings {
 }
 `;
 
+  // src/ui/toast.js
+  var StatusToast = class {
+    constructor() {
+      this._el = null;
+      this._timer = 0;
+    }
+    _ensureElement() {
+      if (this._el || !document.body) return;
+      this._el = document.createElement("div");
+      this._el.id = "ja-toast";
+      this._el.setAttribute("role", "status");
+      this._el.setAttribute("aria-live", "polite");
+      this._el.hidden = true;
+      document.body.appendChild(this._el);
+    }
+    _moveToFullscreen() {
+      if (!this._el) return;
+      const fs = document.fullscreenElement;
+      const target = fs && fs.tagName !== "VIDEO" ? fs : document.body;
+      if (target && this._el.parentElement !== target) {
+        target.appendChild(this._el);
+      }
+    }
+    show(message, durationMs = 1700) {
+      this._ensureElement();
+      if (!this._el) return;
+      this._moveToFullscreen();
+      this._el.textContent = message;
+      this._el.hidden = false;
+      this._el.classList.add("ja-toast-visible");
+      window.clearTimeout(this._timer);
+      this._timer = window.setTimeout(() => {
+        if (!this._el) return;
+        this._el.classList.remove("ja-toast-visible");
+        this._el.hidden = true;
+      }, durationMs);
+    }
+    destroy() {
+      window.clearTimeout(this._timer);
+      this._timer = 0;
+      this._el?.remove();
+      this._el = null;
+    }
+  };
+
   // src/ui/panel.js
   var SUN_ICON_SVG = `
   <circle cx="12" cy="12" r="4"/>
   <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>
 `;
-  function renderSliderMarkup(key) {
-    const field = FIELD_BY_KEY[key];
-    if (!field) return "";
-    return `
-    <div class="ja-field">
-      <label class="ja-label" for="ja-slider-${field.key}">
-        <span>${field.label}</span>
-        <strong class="ja-value" data-value="${field.key}"></strong>
-      </label>
-      <input
-        id="ja-slider-${field.key}"
-        type="range"
-        data-key="${field.key}"
-        min="${field.min}"
-        max="${field.max}"
-        step="${field.step}"
-      >
-    </div>
-  `;
-  }
-  function renderPixelSettingMarkup(key, ariaLabel) {
-    const field = FIELD_BY_KEY[key];
-    if (!field) return "";
-    return `
-    <div class="ja-pixel-setting">
-      ${renderSliderMarkup(key)}
-      <label class="ja-pixel-box" for="ja-number-${field.key}">
-        <input
-          id="ja-number-${field.key}"
-          data-ja-number="${field.key}"
-          type="number"
-          min="${field.min}"
-          max="${field.max}"
-          step="${field.step}"
-          inputmode="numeric"
-          aria-label="${ariaLabel}"
-        >
-        <span>px</span>
-      </label>
-    </div>
-  `;
+  var QUICK_FORMATS = [
+    { id: "auto", labelKey: "quickAuto", ratio: 0 },
+    { id: "239", label: "2.39:1", ratio: 2.39 },
+    { id: "169", label: "16:9", ratio: 16 / 9 },
+    { id: "43", label: "4:3", ratio: 4 / 3 }
+  ];
+  function isEditableElement(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return Boolean(target.isContentEditable);
   }
   function updateRangeFill(input) {
     const min = Number(input.min);
@@ -2843,9 +3698,13 @@ struct Settings {
     input.style.setProperty("--ja-progress", `${clamp(pct, 0, 100)}%`);
   }
   var AmbilightUi = class {
-    constructor({ store, getStatus }) {
+    constructor({ store, getStatus, onRescan, getDiagnosticReport }) {
       this._store = store;
       this._getStatus = getStatus;
+      this._onRescan = onRescan;
+      this._getDiagnosticReport = getDiagnosticReport;
+      this._t = createTranslator();
+      this._toast = new StatusToast();
       this._destroyed = false;
       this._style = null;
       this._button = null;
@@ -2856,8 +3715,20 @@ struct Settings {
         if (this._panel.contains(event.target) || this._button?.contains(event.target)) return;
         this.closePanel();
       };
+      this._onPointerRelease = () => {
+        this._panel?.classList.remove("ja-adjusting");
+      };
       this._onKeyDown = (event) => {
-        if (event.key === "Escape") this.closePanel();
+        if (event.key === "Escape") {
+          this.closePanel();
+          return;
+        }
+        if (this._store.getValue("shortcutEnabled") && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "a" && !isEditableElement(event.target)) {
+          event.preventDefault();
+          const nextEnabled = !this._store.getValue("enabled");
+          this._store.update({ enabled: nextEnabled }, { immediate: true });
+          this._toast.show(this._t(nextEnabled ? "toastEnabled" : "toastDisabled"));
+        }
       };
       this._onFullscreen = () => {
         this._movePanelToFullscreen();
@@ -2867,7 +3738,7 @@ struct Settings {
       this._unsubscribe = this._store.subscribe((config) => {
         this._syncButtonState(config);
         this._syncInputs(config);
-        this.updateBarStatus();
+        this.updateLiveIndicators();
       });
     }
     get isButtonConnected() {
@@ -2882,10 +3753,55 @@ struct Settings {
     get buttonVisible() {
       return Boolean(this._button?.isConnected && getComputedStyle(this._button).display !== "none");
     }
+    _renderSliderMarkup(key) {
+      const field = FIELD_BY_KEY[key];
+      if (!field) return "";
+      const label = this._t(`field_${field.key}`);
+      return `
+      <div class="ja-field">
+        <label class="ja-label" for="ja-slider-${field.key}">
+          <span>${label}</span>
+          <strong class="ja-value" data-value="${field.key}"></strong>
+        </label>
+        <input
+          id="ja-slider-${field.key}"
+          type="range"
+          data-key="${field.key}"
+          min="${field.min}"
+          max="${field.max}"
+          step="${field.step}"
+        >
+      </div>
+    `;
+    }
+    _renderPixelSettingMarkup(key, ariaKey) {
+      const field = FIELD_BY_KEY[key];
+      if (!field) return "";
+      return `
+      <div class="ja-pixel-setting">
+        ${this._renderSliderMarkup(key)}
+        <label class="ja-pixel-box" for="ja-number-${field.key}">
+          <input
+            id="ja-number-${field.key}"
+            data-ja-number="${field.key}"
+            type="number"
+            min="${field.min}"
+            max="${field.max}"
+            step="${field.step}"
+            inputmode="numeric"
+            aria-label="${this._t(ariaKey)}"
+          >
+          <span>px</span>
+        </label>
+      </div>
+    `;
+    }
     mount() {
       if (this._destroyed || !document.body) return;
       this._createDom();
       document.addEventListener("pointerdown", this._onOutsidePointer);
+      window.addEventListener("pointerup", this._onPointerRelease);
+      window.addEventListener("pointercancel", this._onPointerRelease);
       document.addEventListener("keydown", this._onKeyDown);
       document.addEventListener("fullscreenchange", this._onFullscreen);
       window.addEventListener("resize", this._onResize);
@@ -2899,11 +3815,12 @@ struct Settings {
       this._style.textContent = UI_STYLES;
       document.head.appendChild(this._style);
       const config = this._store.get();
+      const t = this._t;
       this._button = document.createElement("button");
       this._button.type = "button";
       this._button.id = "ja-native-ambient-button";
       this._button.className = "paper-icon-button-light ja-native-osd-button";
-      this._button.setAttribute("aria-label", "Paramètres Ambilight");
+      this._button.setAttribute("aria-label", t("btnAria"));
       this._button.setAttribute("aria-haspopup", "dialog");
       this._button.setAttribute("aria-expanded", "false");
       this._button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${SUN_ICON_SVG}</svg>`;
@@ -2915,8 +3832,14 @@ struct Settings {
       this._panel.id = "ja-preferences";
       this._panel.hidden = true;
       this._panel.setAttribute("role", "dialog");
-      this._panel.setAttribute("aria-label", "Paramètres Ambilight");
+      this._panel.setAttribute("aria-label", t("btnAria"));
       this._panel.setAttribute("aria-modal", "false");
+      const presetsHtml = PRESETS.map(
+        (preset) => `<button type="button" class="ja-chip" data-ja-preset="${preset.id}" aria-pressed="false">${t(preset.labelKey)}</button>`
+      ).join("");
+      const quickFormatsHtml = QUICK_FORMATS.map(
+        (fmt) => `<button type="button" class="ja-chip" data-ja-format="${fmt.ratio}">${fmt.labelKey ? t(fmt.labelKey) : fmt.label}</button>`
+      ).join("");
       this._panel.innerHTML = `
       <div class="ja-header">
         <div class="ja-heading">
@@ -2926,123 +3849,179 @@ struct Settings {
             </svg>
           </span>
           <div>
-            <div class="ja-heading-title">Ambilight</div>
-            <div class="ja-heading-caption">Paramètres du lecteur</div>
+            <div class="ja-heading-title">${t("title")}</div>
+            <div class="ja-heading-caption">${t("caption")}</div>
           </div>
         </div>
-        <button type="button" class="ja-close paper-icon-button-light" aria-label="Fermer les paramètres">×</button>
+        <div class="ja-header-right">
+          <span class="ja-mode-badge" id="ja-mode-badge">${t("badgeIdle")}</span>
+          <button type="button" class="ja-close paper-icon-button-light" aria-label="${t("closeAria")}">×</button>
+        </div>
       </div>
       <div class="ja-master">
         <label class="ja-toggle-row">
           <span>
-            <span class="ja-master-title">Activer l'Ambilight</span>
-            <span class="ja-subtitle">Crée un halo lumineux autour de la vidéo</span>
+            <span class="ja-master-title">${t("masterTitle")}</span>
+            <span class="ja-subtitle">${t("masterSub")}</span>
           </span>
-          <input class="ja-switch" type="checkbox" role="switch" id="ja-enable" aria-label="Activer l'Ambilight">
+          <input class="ja-switch" type="checkbox" role="switch" id="ja-enable" aria-label="${t("masterTitle")}">
         </label>
       </div>
-      <div class="ja-tabs" role="tablist" aria-label="Catégories de paramètres">
-        <button class="ja-tab" type="button" role="tab" id="ja-tab-light" aria-selected="true" aria-controls="ja-pane-light" data-ja-tab="light">Lumière</button>
-        <button class="ja-tab" type="button" role="tab" id="ja-tab-video" aria-selected="false" aria-controls="ja-pane-video" data-ja-tab="video" tabindex="-1">Vidéo</button>
-        <button class="ja-tab" type="button" role="tab" id="ja-tab-advanced" aria-selected="false" aria-controls="ja-pane-advanced" data-ja-tab="advanced" tabindex="-1">Avancé</button>
+      <div class="ja-tabs" role="tablist" aria-label="${t("tabsAria")}">
+        <button class="ja-tab" type="button" role="tab" id="ja-tab-light" aria-selected="true" aria-controls="ja-pane-light" data-ja-tab="light">${t("tabLight")}</button>
+        <button class="ja-tab" type="button" role="tab" id="ja-tab-video" aria-selected="false" aria-controls="ja-pane-video" data-ja-tab="video" tabindex="-1">${t("tabVideo")}</button>
+        <button class="ja-tab" type="button" role="tab" id="ja-tab-advanced" aria-selected="false" aria-controls="ja-pane-advanced" data-ja-tab="advanced" tabindex="-1">${t("tabAdvanced")}</button>
       </div>
       <div class="ja-scroll">
         <section id="ja-pane-light" role="tabpanel" aria-labelledby="ja-tab-light" data-ja-pane="light">
-          <div class="ja-pane-intro">Règle la douceur et la diffusion de la lumière.</div>
-          <div class="ja-group">
-            <div class="ja-group-heading">
-              <span class="ja-section-title">Éclairage</span>
-              <span class="ja-group-caption">Halo lumineux</span>
-            </div>
-            ${renderSliderMarkup("blur")}
+          <div class="ja-pane-intro">${t("lightIntro")}</div>
+          <div class="ja-presets" role="group" aria-label="${t("presetsTitle")}">
+            ${presetsHtml}
           </div>
           <div class="ja-group">
             <div class="ja-group-heading">
-              <span class="ja-section-title">Fondu horizontal</span>
-              <span class="ja-group-caption">Atténuation vers les côtés</span>
+              <span class="ja-section-title">${t("lightingTitle")}</span>
+              <span class="ja-group-caption">${t("lightingCaption")}</span>
             </div>
-            ${renderSliderMarkup("fadePower")}
-            ${renderSliderMarkup("fadeStrength")}
-            ${renderSliderMarkup("fadeStart")}
-            ${renderSliderMarkup("fadeEnd")}
-            <p class="ja-help">Le fondu agit à gauche et à droite, jamais en haut ou en bas.</p>
+            ${this._renderSliderMarkup("blur")}
+            ${this._renderSliderMarkup("smoothingMs")}
+            <div class="ja-option">
+              <label class="ja-toggle-row">
+                <span>
+                  <span class="ja-master-title">${t("darkDampTitle")}</span>
+                  <span class="ja-subtitle">${t("darkDampSub")}</span>
+                </span>
+                <input class="ja-switch" type="checkbox" role="switch" id="ja-dark-damp">
+              </label>
+            </div>
+          </div>
+          <div class="ja-group">
+            <div class="ja-group-heading">
+              <span class="ja-section-title">${t("fadeTitle")}</span>
+              <span class="ja-group-caption">${t("fadeCaption")}</span>
+            </div>
+            ${this._renderSliderMarkup("fadePower")}
+            ${this._renderSliderMarkup("fadeStrength")}
+            ${this._renderSliderMarkup("fadeStart")}
+            ${this._renderSliderMarkup("fadeEnd")}
+            <p class="ja-help">${t("fadeHelp")}</p>
           </div>
         </section>
         <section id="ja-pane-video" role="tabpanel" aria-labelledby="ja-tab-video" data-ja-pane="video" hidden>
-          <div class="ja-pane-intro">Ajuste les bords du halo sans déformer le film.</div>
+          <div class="ja-pane-intro">${t("videoIntro")}</div>
           <div class="ja-group">
             <div class="ja-group-heading">
-              <span class="ja-section-title">Jonction avec la vidéo</span>
+              <span class="ja-section-title">${t("edgeTitle")}</span>
             </div>
             <div class="ja-option ja-option-first">
               <label class="ja-toggle-row">
                 <span>
-                  <span class="ja-master-title">Transition douce</span>
-                  <span class="ja-subtitle">Adoucit les bords gauche et droit</span>
+                  <span class="ja-master-title">${t("edgeToggleTitle")}</span>
+                  <span class="ja-subtitle">${t("edgeToggleSub")}</span>
                 </span>
                 <input class="ja-switch" type="checkbox" role="switch" id="ja-edge-enable">
               </label>
             </div>
-            ${renderSliderMarkup("edgeBlendWidth")}
+            ${this._renderSliderMarkup("edgeBlendWidth")}
           </div>
           <div class="ja-group">
             <div class="ja-group-heading">
-              <span class="ja-section-title">Bandes noires du halo</span>
-              <span class="ja-group-caption">Détection ou ajustement manuel</span>
+              <span class="ja-section-title">${t("barsTitle")}</span>
+              <span class="ja-group-caption">${t("barsCaption")}</span>
             </div>
             <div class="ja-option ja-option-first">
               <label class="ja-toggle-row">
                 <span>
-                  <span class="ja-master-title">Détection automatique</span>
-                  <span class="ja-subtitle">Attend 9 s de bandes stables</span>
+                  <span class="ja-master-title">${t("autoDetectTitle")}</span>
+                  <span class="ja-subtitle">${t("autoDetectSub")}</span>
                 </span>
                 <input class="ja-switch" type="checkbox" role="switch" id="ja-halo-auto">
               </label>
             </div>
-            <div class="ja-manual-hint">À 0 px, l'automatique choisit le décalage. Une valeur manuelle prend la priorité.</div>
-            ${renderPixelSettingMarkup("haloManualSidePx", "Décalage gauche droite en pixels")}
-            ${renderPixelSettingMarkup("haloManualTopPx", "Décalage haut bas en pixels")}
-            <p class="ja-help">Les valeurs déplacent le bord du halo vers le centre de l'image, sans bande colorée ajoutée.</p>
+            <div class="ja-preview-row">
+              <div class="ja-preview-frame" aria-hidden="true">
+                <div class="ja-preview-video" id="ja-preview-video"></div>
+              </div>
+              <div class="ja-preview-meta" id="ja-halo-status">${t("previewWaiting")}</div>
+              <button type="button" class="ja-mini-btn" id="ja-rescan-btn">${t("rescanBtn")}</button>
+            </div>
+            <div class="ja-quick-formats" role="group" aria-label="${t("quickFormatLabel")}">
+              ${quickFormatsHtml}
+            </div>
+            <div class="ja-manual-hint">${t("manualHint")}</div>
+            ${this._renderPixelSettingMarkup("haloManualSidePx", "ariaSidePx")}
+            ${this._renderPixelSettingMarkup("haloManualTopPx", "ariaTopPx")}
+            <p class="ja-help">${t("manualHelp")}</p>
           </div>
           <details class="ja-optional">
-            <summary>Options supplémentaires de recadrage vidéo</summary>
+            <summary>${t("optionalCropSummary")}</summary>
             <div class="ja-optional-body">
-              <p class="ja-help">À utiliser seulement si tu veux également recadrer l'image visible.</p>
+              <p class="ja-help">${t("optionalCropHelp")}</p>
               <div class="ja-option ja-option-first">
                 <label class="ja-toggle-row">
-                  <span class="ja-master-title">Bandes horizontales</span>
+                  <span class="ja-master-title">${t("cropHorizontal")}</span>
                   <input class="ja-switch" type="checkbox" role="switch" id="ja-blackbars-enable">
                 </label>
-                <div class="ja-status" id="ja-blackbars-status" aria-live="polite">Détection désactivée</div>
+                <div class="ja-status" id="ja-blackbars-status" aria-live="polite">${t("statusDisabled")}</div>
               </div>
               <div class="ja-option">
                 <label class="ja-toggle-row">
-                  <span class="ja-master-title">Bandes verticales</span>
+                  <span class="ja-master-title">${t("cropVertical")}</span>
                   <input class="ja-switch" type="checkbox" role="switch" id="ja-sidebars-enable">
                 </label>
-                <div class="ja-status" id="ja-sidebars-status" aria-live="polite">Détection désactivée</div>
+                <div class="ja-status" id="ja-sidebars-status" aria-live="polite">${t("statusDisabled")}</div>
               </div>
             </div>
           </details>
         </section>
         <section id="ja-pane-advanced" role="tabpanel" aria-labelledby="ja-tab-advanced" data-ja-pane="advanced" hidden>
-          <div class="ja-pane-intro">Paramètres techniques pouvant augmenter l'utilisation du GPU.</div>
+          <div class="ja-pane-intro">${t("advancedIntro")}</div>
           <div class="ja-group">
             <div class="ja-group-heading">
-              <span class="ja-section-title">Performance</span>
-              <span class="ja-group-caption">Fluidité et résolution</span>
+              <span class="ja-section-title">${t("perfTitle")}</span>
+              <span class="ja-group-caption">${t("perfCaption")}</span>
             </div>
-            ${renderSliderMarkup("fps")}
-            ${renderSliderMarkup("resolution")}
+            <div class="ja-option ja-option-first">
+              <label class="ja-toggle-row">
+                <span>
+                  <span class="ja-master-title">${t("gpuRadialTitle")}</span>
+                  <span class="ja-subtitle">${t("gpuRadialSub")}</span>
+                </span>
+                <input class="ja-switch" type="checkbox" role="switch" id="ja-gpu-radial">
+              </label>
+            </div>
+            ${this._renderSliderMarkup("fps")}
+            ${this._renderSliderMarkup("resolution")}
           </div>
           <div class="ja-group">
             <div class="ja-group-heading">
-              <span class="ja-section-title">Projection</span>
+              <span class="ja-section-title">${t("colorsTitle")}</span>
+              <span class="ja-group-caption">${t("colorsCaption")}</span>
             </div>
-            ${renderSliderMarkup("step")}
-            <p class="ja-help">Un espacement plus petit crée davantage de copies de l'image.</p>
+            ${this._renderSliderMarkup("saturation")}
+            ${this._renderSliderMarkup("brightness")}
           </div>
-          <p class="ja-advanced-note">Les couleurs et la luminosité restent fixées aux valeurs de base.</p>
+          <div class="ja-group">
+            <div class="ja-group-heading">
+              <span class="ja-section-title">${t("projectionTitle")}</span>
+            </div>
+            ${this._renderSliderMarkup("step")}
+            <p class="ja-help">${t("projectionHelp")}</p>
+          </div>
+          <div class="ja-group">
+            <div class="ja-group-heading">
+              <span class="ja-section-title">${t("shortcutTitle")}</span>
+            </div>
+            <div class="ja-option ja-option-first">
+              <label class="ja-toggle-row">
+                <span>
+                  <span class="ja-master-title">${t("shortcutToggleTitle")}</span>
+                  <span class="ja-subtitle">${t("shortcutToggleSub")}</span>
+                </span>
+                <input class="ja-switch" type="checkbox" role="switch" id="ja-shortcut-enable">
+              </label>
+            </div>
+          </div>
         </section>
       </div>
       <div class="ja-footer">
@@ -3050,26 +4029,29 @@ struct Settings {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M20 6 9 17l-5-5"/>
           </svg>
-          Modifications enregistrées automatiquement
+          ${t("savedNotice")}
         </span>
-        <button class="ja-reset" type="button">Réinitialiser</button>
+        <div class="ja-footer-actions">
+          <button class="ja-reset" id="ja-copy-diag" type="button">${t("copyDiagBtn")}</button>
+          <button class="ja-reset" id="ja-reset-btn" type="button">${t("resetBtn")}</button>
+        </div>
       </div>
     `;
       document.body.appendChild(this._panel);
       this._bindPanelControls();
       this._syncButtonState(config);
       this._syncInputs(config);
-      this.updateBarStatus();
+      this.updateLiveIndicators();
     }
     _bindPanelControls() {
       const panel = this._panel;
       const tabs = [...panel.querySelectorAll("[data-ja-tab]")];
       const selectTab = (name) => {
-        for (const tab of tabs) {
+        tabs.forEach((tab) => {
           const active = tab.dataset.jaTab === name;
           tab.setAttribute("aria-selected", String(active));
           tab.tabIndex = active ? 0 : -1;
-        }
+        });
         panel.querySelectorAll("[data-ja-pane]").forEach((pane) => {
           pane.hidden = pane.dataset.jaPane !== name;
         });
@@ -3077,7 +4059,7 @@ struct Settings {
         if (scroller) scroller.scrollTop = 0;
         this._positionPanel();
       };
-      for (const tab of tabs) {
+      tabs.forEach((tab) => {
         tab.addEventListener("click", () => selectTab(tab.dataset.jaTab));
         tab.addEventListener("keydown", (event) => {
           const index = tabs.indexOf(tab);
@@ -3089,7 +4071,7 @@ struct Settings {
           selectTab(tabs[nextIndex].dataset.jaTab);
           tabs[nextIndex].focus();
         });
-      }
+      });
       panel.querySelector(".ja-close").addEventListener("click", () => this.closePanel());
       const bindCheckbox = (selector, key, immediate = true) => {
         panel.querySelector(selector).addEventListener("change", (event) => {
@@ -3097,13 +4079,39 @@ struct Settings {
         });
       };
       bindCheckbox("#ja-enable", "enabled", true);
+      bindCheckbox("#ja-dark-damp", "darkSceneDampening", true);
+      bindCheckbox("#ja-gpu-radial", "gpuRadialRenderer", true);
+      bindCheckbox("#ja-shortcut-enable", "shortcutEnabled", true);
       bindCheckbox("#ja-blackbars-enable", "removeBlackBars", true);
       bindCheckbox("#ja-sidebars-enable", "removeBlackSidebars", true);
       bindCheckbox("#ja-halo-auto", "haloAutoMargins", true);
       bindCheckbox("#ja-edge-enable", "edgeBlendEnabled", false);
+      panel.querySelectorAll("[data-ja-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const preset = PRESETS.find((item) => item.id === btn.dataset.jaPreset);
+          if (!preset) return;
+          this._store.update(preset.values, { immediate: true });
+        });
+      });
+      panel.querySelector("#ja-rescan-btn").addEventListener("click", () => {
+        this._onRescan?.();
+        this._toast.show(this._t("rescanToast"));
+        this.updateLiveIndicators();
+      });
+      panel.querySelectorAll("[data-ja-format]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const ratio = Number(btn.dataset.jaFormat) || 0;
+          const dims = this._getStatus().sourceDimensions || { width: 1920, height: 1080 };
+          const offsets = computeQuickAspectOffsets(ratio, dims.width, dims.height);
+          this._store.update(offsets, { immediate: true });
+        });
+      });
       SLIDER_FIELDS.forEach((field) => {
         const slider = panel.querySelector(`[data-key="${field.key}"]`);
         if (!slider) return;
+        slider.addEventListener("pointerdown", () => {
+          panel.classList.add("ja-adjusting");
+        });
         slider.addEventListener("input", () => {
           const value = Number(slider.value);
           const output = panel.querySelector(`[data-value="${field.key}"]`);
@@ -3137,7 +4145,16 @@ struct Settings {
           this._store.update({ [key]: clamped }, { immediate: true });
         });
       });
-      panel.querySelector(".ja-reset").addEventListener("click", () => {
+      panel.querySelector("#ja-copy-diag").addEventListener("click", () => {
+        const payload = this._getDiagnosticReport?.() || this._getStatus();
+        const text = JSON.stringify(payload, null, 2);
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(text).then(() => this._toast.show(this._t("copyDiagOk"))).catch(() => this._toast.show(this._t("copyDiagErr")));
+        } else {
+          this._toast.show(this._t("copyDiagErr"));
+        }
+      });
+      panel.querySelector("#ja-reset-btn").addEventListener("click", () => {
         this._store.reset();
       });
     }
@@ -3145,31 +4162,39 @@ struct Settings {
       if (!this._button) return;
       this._button.setAttribute("aria-pressed", String(config.enabled));
       this._button.classList.toggle("ja-ambient-enabled", config.enabled);
-      this._button.title = config.enabled ? "Ambilight activé (paramètres)" : "Ambilight désactivé (paramètres)";
+      this._button.title = this._t(config.enabled ? "btnEnabled" : "btnDisabled");
     }
     _syncInputs(config) {
       if (!this._panel) return;
       const panel = this._panel;
-      for (const field of SLIDER_FIELDS) {
+      SLIDER_FIELDS.forEach((field) => {
         const slider = panel.querySelector(`[data-key="${field.key}"]`);
         const output = panel.querySelector(`[data-value="${field.key}"]`);
         const nextValue = String(config[field.key]);
         if (slider && slider.value !== nextValue) {
           slider.value = nextValue;
-          updateRangeFill(slider);
-        } else if (slider) {
+        }
+        if (slider) {
           updateRangeFill(slider);
         }
         if (output) {
           output.textContent = formatFieldValue(field.key, config[field.key]);
         }
-      }
+      });
       panel.querySelector("#ja-enable").checked = config.enabled;
+      panel.querySelector("#ja-dark-damp").checked = config.darkSceneDampening;
+      panel.querySelector("#ja-gpu-radial").checked = config.gpuRadialRenderer;
+      panel.querySelector("#ja-shortcut-enable").checked = config.shortcutEnabled;
       panel.querySelector("#ja-blackbars-enable").checked = config.removeBlackBars;
       panel.querySelector("#ja-sidebars-enable").checked = config.removeBlackSidebars;
       panel.querySelector("#ja-halo-auto").checked = config.haloAutoMargins;
       panel.querySelector("#ja-edge-enable").checked = config.edgeBlendEnabled;
       panel.querySelector('[data-key="edgeBlendWidth"]').disabled = !config.edgeBlendEnabled;
+      panel.querySelector('[data-key="step"]').disabled = config.gpuRadialRenderer;
+      const activePreset = findMatchingPreset(config);
+      panel.querySelectorAll("[data-ja-preset]").forEach((btn) => {
+        btn.setAttribute("aria-pressed", String(btn.dataset.jaPreset === activePreset));
+      });
       panel.querySelectorAll("[data-ja-number]").forEach((input) => {
         if (document.activeElement === input) return;
         const key = input.dataset.jaNumber;
@@ -3198,7 +4223,10 @@ struct Settings {
       this._panel.style.top = `${top}px`;
     }
     closePanel() {
-      if (this._panel) this._panel.hidden = true;
+      if (this._panel) {
+        this._panel.hidden = true;
+        this._panel.classList.remove("ja-adjusting");
+      }
       if (this._button) this._button.setAttribute("aria-expanded", "false");
     }
     togglePanel() {
@@ -3209,31 +4237,65 @@ struct Settings {
       }
       if (!this._panel.hidden) {
         this._positionPanel();
-        this.updateBarStatus();
+        this.updateLiveIndicators();
       }
     }
-    updateBarStatus() {
+    updateLiveIndicators() {
       if (!this._panel) return;
       const config = this._store.get();
       const state2 = this._getStatus();
+      const t = this._t;
+      const badge = this._panel.querySelector("#ja-mode-badge");
+      if (badge) {
+        let badgeText = t("badgeIdle");
+        if (config.enabled && state2.engineMounted) {
+          const fpsPart = state2.measuredFps > 0 ? ` · ${state2.measuredFps} FPS` : "";
+          badgeText = `${state2.sourceType} · ${state2.rendererMode}${fpsPart}`;
+        } else if (config.enabled && state2.sourceType !== "Aucune") {
+          badgeText = state2.sourceType;
+        }
+        if (badge.textContent !== badgeText) badge.textContent = badgeText;
+      }
+      const haloStatusEl = this._panel.querySelector("#ja-halo-status");
+      const previewVideoEl = this._panel.querySelector("#ja-preview-video");
+      if (haloStatusEl) {
+        const nextText = state2.haloCrop?.status || t("previewWaiting");
+        if (haloStatusEl.textContent !== nextText) haloStatusEl.textContent = nextText;
+      }
+      if (previewVideoEl) {
+        const dims = state2.sourceDimensions;
+        const insets = state2.haloCrop?.overlayInsetsPx;
+        if (dims && insets) {
+          const l = clamp(insets.left / dims.width * 100, 0, 38);
+          const r = clamp(insets.right / dims.width * 100, 0, 38);
+          const top = clamp(insets.top / dims.height * 100, 0, 38);
+          const b = clamp(insets.bottom / dims.height * 100, 0, 38);
+          previewVideoEl.style.inset = `${top.toFixed(1)}% ${r.toFixed(1)}% ${b.toFixed(1)}% ${l.toFixed(1)}%`;
+        } else {
+          previewVideoEl.style.inset = "0";
+        }
+      }
       const horizontalEl = this._panel.querySelector("#ja-blackbars-status");
       const verticalEl = this._panel.querySelector("#ja-sidebars-status");
       const formatMessage = (enabled, engineStatus) => {
-        if (!config.enabled) return "Activer Ambilight pour analyser";
-        if (!enabled) return "Détection désactivée";
+        if (!config.enabled) return t("statusEnableFirst");
+        if (!enabled) return t("statusDisabled");
         if (!state2.videoPresent && state2.sourceType !== "WebGPU") {
-          return "Source vidéo introuvable dans le lecteur";
+          return t("statusNoVideo");
         }
         if (!state2.videoReady && state2.sourceType !== "WebGPU") {
-          return `Aucune vidéo HTML5 prête (${state2.readyVideoCount}/${state2.videoCount})`;
+          return t("statusNoReady", {
+            ready: state2.readyVideoCount,
+            total: state2.videoCount
+          });
         }
         if (!state2.engineMounted) {
-          return state2.lastMountError ? `Erreur moteur : ${state2.lastMountError}` : "Initialisation du moteur Ambilight...";
+          return state2.lastMountError ? t("statusEngineError", { error: state2.lastMountError }) : t("statusInit");
         }
         if (state2.sourceType === "WebGPU" && !state2.captureHealthy) {
           return state2.captureStatus;
         }
-        return engineStatus || "Analyse en cours";
+        return engineStatus || t("statusAnalyzing");
       };
       if (horizontalEl) {
         const text = formatMessage(config.removeBlackBars, state2.blackBarsStatus);
@@ -3270,7 +4332,7 @@ struct Settings {
       }
       if (!this._panel.hidden) {
         this._positionPanel();
-        this.updateBarStatus();
+        this.updateLiveIndicators();
       }
     }
     destroy() {
@@ -3278,9 +4340,12 @@ struct Settings {
       this._destroyed = true;
       this._unsubscribe?.();
       document.removeEventListener("pointerdown", this._onOutsidePointer);
+      window.removeEventListener("pointerup", this._onPointerRelease);
+      window.removeEventListener("pointercancel", this._onPointerRelease);
       document.removeEventListener("keydown", this._onKeyDown);
       document.removeEventListener("fullscreenchange", this._onFullscreen);
       window.removeEventListener("resize", this._onResize);
+      this._toast.destroy();
       this._button?.remove();
       this._panel?.remove();
       this._style?.remove();
@@ -3351,7 +4416,13 @@ struct Settings {
       this._destroyed = false;
       this._ui = new AmbilightUi({
         store: this._store,
-        getStatus: () => this.getStatus()
+        getStatus: () => this.getStatus(),
+        onRescan: () => this.rescanBars(),
+        getDiagnosticReport: () => ({
+          status: this.getStatus(),
+          config: this._store.get(),
+          videos: listVideos()
+        })
       });
       this._unsubscribeConfig = this._store.subscribe((config) => {
         if (!config.enabled) {
@@ -3437,12 +4508,15 @@ struct Settings {
         console.error("[AmbiFin] Impossible de monter le moteur :", error);
       }
     }
+    rescanBars() {
+      this._engine?.rescanBars();
+    }
     sync() {
       if (this._destroyed) return;
       this.syncEngine();
       this._ui.syncButton();
       if (this._ui.isPanelOpen) {
-        this._ui.updateBarStatus();
+        this._ui.updateLiveIndicators();
       }
     }
     getStatus() {
@@ -3474,6 +4548,10 @@ struct Settings {
         videoHeight: video?.videoHeight || 0,
         readyState: video?.readyState ?? -1,
         engineMounted: Boolean(this._engine),
+        rendererMode: this._engine?.rendererMode || "Canvas2D",
+        measuredFps: this._engine?.measuredFps || 0,
+        sourceDimensions: this._engine?.sourceDimensions || getActiveSourceDimensions(),
+        darkSceneGain: this._engine?.darkSceneGain ?? 1,
         overlayLocation: this._engine?.overlayLocation || "En attente",
         gpuContentMargins: this._engine?.gpuContentMargins || null,
         gpuMarginLocks: this._engine?.gpuMarginLocks || null,
@@ -3519,6 +4597,7 @@ struct Settings {
         },
         set: (patch) => app2._store.update(patch, { immediate: true }),
         reset: () => app2._store.reset(),
+        rescan: () => app2.rescanBars(),
         sync: () => app2.sync(),
         listVideos: () => listVideos(),
         get status() {

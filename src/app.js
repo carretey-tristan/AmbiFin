@@ -31,7 +31,13 @@ export class AmbiFinApp {
 
     this._ui = new AmbilightUi({
       store: this._store,
-      getStatus: () => this.getStatus()
+      getStatus: () => this.getStatus(),
+      onRescan: () => this.rescanBars(),
+      getDiagnosticReport: () => ({
+        status: this.getStatus(),
+        config: this._store.get(),
+        videos: listVideos()
+      })
     });
 
     this._unsubscribeConfig = this._store.subscribe((config) => {
@@ -137,12 +143,16 @@ export class AmbiFinApp {
     }
   }
 
+  rescanBars() {
+    this._engine?.rescanBars();
+  }
+
   sync() {
     if (this._destroyed) return;
     this.syncEngine();
     this._ui.syncButton();
     if (this._ui.isPanelOpen) {
-      this._ui.updateBarStatus();
+      this._ui.updateLiveIndicators();
     }
   }
 
@@ -182,6 +192,10 @@ export class AmbiFinApp {
       videoHeight: video?.videoHeight || 0,
       readyState: video?.readyState ?? -1,
       engineMounted: Boolean(this._engine),
+      rendererMode: this._engine?.rendererMode || 'Canvas2D',
+      measuredFps: this._engine?.measuredFps || 0,
+      sourceDimensions: this._engine?.sourceDimensions || getActiveSourceDimensions(),
+      darkSceneGain: this._engine?.darkSceneGain ?? 1,
       overlayLocation: this._engine?.overlayLocation || 'En attente',
       gpuContentMargins: this._engine?.gpuContentMargins || null,
       gpuMarginLocks: this._engine?.gpuMarginLocks || null,
@@ -231,6 +245,7 @@ export class AmbiFinApp {
       },
       set: (patch) => app._store.update(patch, { immediate: true }),
       reset: () => app._store.reset(),
+      rescan: () => app.rescanBars(),
       sync: () => app.sync(),
       listVideos: () => listVideos(),
       get status() {

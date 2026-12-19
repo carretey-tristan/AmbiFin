@@ -1,20 +1,22 @@
 export const STORAGE_KEY = 'jellyfin-ambilight-settings-v1';
 
 export const FIXED_LIGHT = Object.freeze({
-  spread: 400,
-  brightness: 1.0,
-  saturation: 1.0
+  spread: 400
 });
 
 export const DEFAULT_CONFIG = Object.freeze({
   enabled: false,
   blur: 12.7,
+  smoothingMs: 140,
   spread: FIXED_LIGHT.spread,
   step: 0.015,
   fps: 30,
   resolution: 1.0,
-  saturation: FIXED_LIGHT.saturation,
-  brightness: FIXED_LIGHT.brightness,
+  saturation: 1.0,
+  brightness: 1.0,
+  darkSceneDampening: false,
+  gpuRadialRenderer: true,
+  shortcutEnabled: true,
 
   fadeStart: 0,
   fadeEnd: 1,
@@ -34,6 +36,7 @@ export const DEFAULT_CONFIG = Object.freeze({
 
 export const SLIDER_FIELDS = Object.freeze([
   { key: 'blur', label: 'Flou', min: 0, max: 40, step: 0.1, unit: '%' },
+  { key: 'smoothingMs', label: 'Lissage temporel', min: 20, max: 400, step: 10, unit: ' ms', integer: true },
   { key: 'edgeBlendWidth', label: 'Largeur de la transition', min: 10, max: 200, step: 5, unit: ' px', integer: true },
   { key: 'haloManualSidePx', label: 'Décalage gauche / droite', min: 0, max: 800, step: 1, unit: ' px', integer: true },
   { key: 'haloManualTopPx', label: 'Décalage haut / bas', min: 0, max: 500, step: 1, unit: ' px', integer: true },
@@ -43,6 +46,8 @@ export const SLIDER_FIELDS = Object.freeze([
   { key: 'fadeEnd', label: 'Fin du fondu', min: 0.2, max: 1, step: 0.01, unit: '' },
   { key: 'fps', label: 'FPS Ambilight', min: 10, max: 60, step: 5, unit: '', integer: true },
   { key: 'resolution', label: 'Qualité de rendu', min: 0.25, max: 1, step: 0.05, unit: '×' },
+  { key: 'saturation', label: 'Saturation', min: 0.5, max: 2.0, step: 0.05, unit: '×' },
+  { key: 'brightness', label: 'Luminosité', min: 0.5, max: 1.8, step: 0.05, unit: '×' },
   { key: 'step', label: 'Espacement des zooms', min: 0.002, max: 0.05, step: 0.001, unit: '', decimals: 3 }
 ]);
 
@@ -52,6 +57,9 @@ export const FIELD_BY_KEY = Object.freeze(
 
 export const BOOLEAN_KEYS = Object.freeze([
   'enabled',
+  'darkSceneDampening',
+  'gpuRadialRenderer',
+  'shortcutEnabled',
   'edgeBlendEnabled',
   'removeBlackBars',
   'removeBlackSidebars',
