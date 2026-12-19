@@ -95,6 +95,7 @@ export class AmbilightEngine {
     this._viewH = 0;
     this._videoW = 0;
     this._videoH = 0;
+    this._padCss = 0;
 
     this._onRefresh = () => this.refresh();
     this._onSeeked = () => this._handleSeeked();
@@ -248,6 +249,9 @@ export class AmbilightEngine {
           ready: true,
           content: this._haloCompositorRect(),
           surface: this._source.getBoundingClientRect(),
+          viewW: this._viewW,
+          viewH: this._viewH,
+          padCss: this._padCss,
           blur: this._config.blur,
           saturation: this._config.saturation,
           brightness: this._config.brightness,
@@ -391,12 +395,20 @@ export class AmbilightEngine {
     if (!this._viewW || !this._viewH || !this._videoW || !this._videoH) return;
 
     const cw = this._canvas.width;
-    const bw = (this._videoW * cw) / this._viewW;
-    const actual = this._isGPU ? this._gpuContentRect() : null;
-    const leftEdge = actual ? (actual.left * cw) / this._viewW : (cw - bw) / 2;
-    const rightEdge = actual ? (actual.right * cw) / this._viewW : (cw + bw) / 2;
+    const totalW = this._viewW + 2 * this._padCss;
+    const scaleX = cw / Math.max(1, totalW);
+    const viewportLeft = this._padCss * scaleX;
+    const viewportRight = (this._padCss + this._viewW) * scaleX;
 
-    this._fadeMask.update(cw, leftEdge, rightEdge, this._config);
+    const actual = this._isGPU ? this._gpuContentRect() : null;
+    const leftEdge = actual
+      ? (this._padCss + actual.left) * scaleX
+      : (this._padCss + (this._viewW - this._videoW) / 2) * scaleX;
+    const rightEdge = actual
+      ? (this._padCss + actual.right) * scaleX
+      : (this._padCss + (this._viewW + this._videoW) / 2) * scaleX;
+
+    this._fadeMask.update(cw, leftEdge, rightEdge, this._config, viewportLeft, viewportRight);
   }
 
   resize() {
@@ -432,8 +444,15 @@ export class AmbilightEngine {
       this._updateHtml5VideoBoundary();
     }
 
-    const cw = Math.max(1, Math.round(this._viewW * this._config.resolution));
-    const ch = Math.max(1, Math.round(this._viewH * this._config.resolution));
+    // Marge d'overscan pour eviter que le flou gaussien n'assombrisse les bords de l'ecran.
+    const blurPx = this._videoH * (this._config.blur / 100) * 0.16;
+    this._padCss = blurPx > 0.01 ? Math.min(200, Math.ceil(blurPx * 2.5)) : 0;
+
+    const totalW = this._viewW + 2 * this._padCss;
+    const totalH = this._viewH + 2 * this._padCss;
+
+    const cw = Math.max(1, Math.round(totalW * this._config.resolution));
+    const ch = Math.max(1, Math.round(totalH * this._config.resolution));
     if (this._canvas.width !== cw || this._canvas.height !== ch) {
       this._canvas.width = cw;
       this._canvas.height = ch;
@@ -442,11 +461,18 @@ export class AmbilightEngine {
     this._updateFadeMask();
 
     if (!this._isGPU) {
-      const blurPx = this._videoH * (this._config.blur / 100) * 0.16;
-      this._canvas.style.filter =
-        `blur(${blurPx.toFixed(2)}px) ` +
-        `saturate(${this._config.saturation}) ` +
-        `brightness(${this._config.brightness})`;
+      Object.assign(this._canvas.style, {
+        left: `${-this._padCss}px`,
+        top: `${-this._padCss}px`,
+        right: 'auto',
+        bottom: 'auto',
+        width: `${totalW}px`,
+        height: `${totalH}px`,
+        filter:
+          `blur(${blurPx.toFixed(2)}px) ` +
+          `saturate(${this._config.saturation}) ` +
+          `brightness(${this._config.brightness})`
+      });
     }
 
     this._lastDrawKey = '';
@@ -625,11 +651,19 @@ export class AmbilightEngine {
 
       const cw = this._canvas.width;
       const ch = this._canvas.height;
-      const boxW = (this._videoW * cw) / this._viewW;
-      const boxH = (this._videoH * ch) / this._viewH;
+      const totalW = this._viewW + 2 * this._padCss;
+      const totalH = this._viewH + 2 * this._padCss;
+      const scaleX = cw / Math.max(1, totalW);
+      const scaleY = ch / Math.max(1, totalH);
+      const boxW = this._videoW * scaleX;
+      const boxH = this._videoH * scaleY;
       const actualBox = this._isGPU ? this._gpuContentRect() : null;
-      const cx = actualBox ? ((actualBox.left + actualBox.width / 2) * cw) / this._viewW : cw / 2;
-      const cy = actualBox ? ((actualBox.top + actualBox.height / 2) * ch) / this._viewH : ch / 2;
+      const cx = actualBox
+        ? (this._padCss + actualBox.left + actualBox.width / 2) * scaleX
+        : cw / 2;
+      const cy = actualBox
+        ? (this._padCss + actualBox.top + actualBox.height / 2) * scaleY
+        : ch / 2;
 
       const drawKey = [
         newSequence,
@@ -661,7 +695,7 @@ export class AmbilightEngine {
         this._ctx.fillRect(0, 0, cw, ch);
       }
 
-      const needed = Math.max(this._viewW / this._videoW, this._viewH / this._videoH);
+      const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
       const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
       const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
 

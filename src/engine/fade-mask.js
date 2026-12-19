@@ -6,17 +6,19 @@ export function computeHorizontalFadeRow(width, leftEdge, rightEdge, options) {
   const power = Math.max(0.1, Number(options.fadePower) || 1.5);
   const strength = clamp(Number(options.fadeStrength) || 0, 0, 1);
 
-  const leftSpace = Math.max(1, leftEdge);
-  const rightSpace = Math.max(1, width - rightEdge);
+  const viewportLeft = Number.isFinite(options.viewportLeft) ? options.viewportLeft : 0;
+  const viewportRight = Number.isFinite(options.viewportRight) ? options.viewportRight : width;
+  const leftSpace = leftEdge - viewportLeft;
+  const rightSpace = viewportRight - rightEdge;
   const data = new Uint8ClampedArray(width * 4);
 
   for (let x = 0; x < width; x++) {
     const px = x + 0.5;
     let distance = 0;
-    if (px < leftEdge) {
-      distance = (leftEdge - px) / leftSpace;
-    } else if (px > rightEdge) {
-      distance = (px - rightEdge) / rightSpace;
+    if (px < leftEdge && leftSpace > 1) {
+      distance = clamp((leftEdge - px) / leftSpace, 0, 1);
+    } else if (px > rightEdge && rightSpace > 1) {
+      distance = clamp((px - rightEdge) / rightSpace, 0, 1);
     }
 
     const t = clamp((distance - start) / (end - start), 0, 1);
@@ -46,7 +48,7 @@ export class FadeMaskCache {
     return this._key;
   }
 
-  update(canvasWidth, leftEdge, rightEdge, config) {
+  update(canvasWidth, leftEdge, rightEdge, config, viewportLeft = 0, viewportRight = canvasWidth) {
     if (!this._ctx || canvasWidth < 1) return false;
 
     const start = clamp(Number(config.fadeStart) || 0, 0, 0.95);
@@ -58,6 +60,8 @@ export class FadeMaskCache {
       canvasWidth,
       leftEdge.toFixed(2),
       rightEdge.toFixed(2),
+      viewportLeft.toFixed(2),
+      viewportRight.toFixed(2),
       start.toFixed(3),
       end.toFixed(3),
       power.toFixed(3),
@@ -75,7 +79,9 @@ export class FadeMaskCache {
       fadeStart: start,
       fadeEnd: end,
       fadePower: power,
-      fadeStrength: strength
+      fadeStrength: strength,
+      viewportLeft,
+      viewportRight
     });
     const imageData = new ImageData(row, canvasWidth, 1);
     this._ctx.putImageData(imageData, 0, 0);

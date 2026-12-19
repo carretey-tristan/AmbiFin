@@ -823,6 +823,8 @@ struct Settings {
       this._scratchCtx = null;
       this._width = 0;
       this._height = 0;
+      this._scratchWidth = 0;
+      this._scratchHeight = 0;
       this._format = "";
       this._lastUploadAt = -Infinity;
       this._lastUploadedVersion = -1;
@@ -845,17 +847,19 @@ struct Settings {
       this._lastFilterKey = "";
       this._status = "Source Ambilight connectée";
     }
-    _ensureResources(targetFormat, width, height) {
-      if (this._pipeline && this._texture && this._format === targetFormat && this._width === width && this._height === height) {
+    _ensureResources(targetFormat, width, height, scratchWidth, scratchHeight) {
+      if (this._pipeline && this._texture && this._format === targetFormat && this._width === width && this._height === height && this._scratchWidth === scratchWidth && this._scratchHeight === scratchHeight) {
         return;
       }
       this._destroyResources();
       this._format = targetFormat;
       this._width = width;
       this._height = height;
+      this._scratchWidth = scratchWidth;
+      this._scratchHeight = scratchHeight;
       this._scratchCanvas = document.createElement("canvas");
-      this._scratchCanvas.width = width;
-      this._scratchCanvas.height = height;
+      this._scratchCanvas.width = scratchWidth;
+      this._scratchCanvas.height = scratchHeight;
       this._scratchCtx = this._scratchCanvas.getContext("2d", { alpha: true });
       if (!this._scratchCtx) {
         throw new Error("Canvas de composition indisponible");
@@ -923,6 +927,8 @@ struct Settings {
       this._scratchCtx = null;
       this._width = 0;
       this._height = 0;
+      this._scratchWidth = 0;
+      this._scratchHeight = 0;
     }
     composite(now) {
       if (!this._ambientCanvas || !this._geometryProvider || document.visibilityState !== "visible") {
@@ -942,14 +948,20 @@ struct Settings {
         if (this._compositedTextures.has(target)) return;
         const format = this._context.getConfiguration()?.format;
         if (!format) return;
-        const scale = Math.min(1, MAX_TRANSFER_WIDTH / Math.max(1, this._ambientCanvas.width));
-        const width = Math.max(1, Math.round(this._ambientCanvas.width * scale));
-        const height = Math.max(1, Math.round(this._ambientCanvas.height * scale));
-        this._ensureResources(format, width, height);
+        const viewW = Math.max(1, geometry.viewW || surface.width);
+        const viewH = Math.max(1, geometry.viewH || surface.height);
+        const padCss = Math.max(0, geometry.padCss || 0);
+        const scale = Math.min(1, MAX_TRANSFER_WIDTH / viewW);
+        const width = Math.max(1, Math.round(viewW * scale));
+        const height = Math.max(1, Math.round(viewH * scale));
+        const padPx = Math.round(padCss * scale);
+        const scratchWidth = width + 2 * padPx;
+        const scratchHeight = height + 2 * padPx;
+        this._ensureResources(format, width, height, scratchWidth, scratchHeight);
         const fps = clamp(Number(geometry.fps) || 30, 10, 60);
         const cssBlur = rect.height * ((geometry.blur || 0) / 100) * 0.16;
         const scaledBlur = Math.max(0, cssBlur * width / Math.max(1, surface.width));
-        const filterKey = `${scaledBlur.toFixed(2)}:${geometry.saturation}:${geometry.brightness}:${width}x${height}`;
+        const filterKey = `${scaledBlur.toFixed(2)}:${geometry.saturation}:${geometry.brightness}:${width}x${height}:${padPx}`;
         const version2 = geometry.haloVersion ?? 0;
         const needsFirstUpload = this._lastUploadedVersion < 0;
         const contentChanged = version2 !== this._lastUploadedVersion || filterKey !== this._lastFilterKey;
@@ -958,12 +970,12 @@ struct Settings {
           this._lastUploadAt = now;
           this._lastUploadedVersion = version2;
           this._lastFilterKey = filterKey;
-          this._scratchCtx.clearRect(0, 0, width, height);
+          this._scratchCtx.clearRect(0, 0, scratchWidth, scratchHeight);
           this._scratchCtx.filter = `blur(${scaledBlur.toFixed(2)}px) saturate(${geometry.saturation}) brightness(${geometry.brightness})`;
-          this._scratchCtx.drawImage(this._ambientCanvas, 0, 0, width, height);
+          this._scratchCtx.drawImage(this._ambientCanvas, 0, 0, scratchWidth, scratchHeight);
           this._scratchCtx.filter = "none";
           this._queue.copyExternalImageToTexture(
-            { source: this._scratchCanvas },
+            { source: this._scratchCanvas, origin: { x: padPx, y: padPx } },
             { texture: this._texture, premultipliedAlpha: false },
             [width, height]
           );
@@ -1314,16 +1326,18 @@ struct Settings {
     const end = clamp(Number(options.fadeEnd) || 0.94, start + 0.01, 1);
     const power = Math.max(0.1, Number(options.fadePower) || 1.5);
     const strength = clamp(Number(options.fadeStrength) || 0, 0, 1);
-    const leftSpace = Math.max(1, leftEdge);
-    const rightSpace = Math.max(1, width - rightEdge);
+    const viewportLeft = Number.isFinite(options.viewportLeft) ? options.viewportLeft : 0;
+    const viewportRight = Number.isFinite(options.viewportRight) ? options.viewportRight : width;
+    const leftSpace = leftEdge - viewportLeft;
+    const rightSpace = viewportRight - rightEdge;
     const data = new Uint8ClampedArray(width * 4);
     for (let x = 0; x < width; x++) {
       const px = x + 0.5;
       let distance = 0;
-      if (px < leftEdge) {
-        distance = (leftEdge - px) / leftSpace;
-      } else if (px > rightEdge) {
-        distance = (px - rightEdge) / rightSpace;
+      if (px < leftEdge && leftSpace > 1) {
+        distance = clamp((leftEdge - px) / leftSpace, 0, 1);
+      } else if (px > rightEdge && rightSpace > 1) {
+        distance = clamp((px - rightEdge) / rightSpace, 0, 1);
       }
       const t = clamp((distance - start) / (end - start), 0, 1);
       const opacity = 1 - strength + strength * Math.pow(1 - t, power);
@@ -1347,7 +1361,7 @@ struct Settings {
     get key() {
       return this._key;
     }
-    update(canvasWidth, leftEdge, rightEdge, config) {
+    update(canvasWidth, leftEdge, rightEdge, config, viewportLeft = 0, viewportRight = canvasWidth) {
       if (!this._ctx || canvasWidth < 1) return false;
       const start = clamp(Number(config.fadeStart) || 0, 0, 0.95);
       const end = clamp(Number(config.fadeEnd) || 0.94, start + 0.01, 1);
@@ -1357,6 +1371,8 @@ struct Settings {
         canvasWidth,
         leftEdge.toFixed(2),
         rightEdge.toFixed(2),
+        viewportLeft.toFixed(2),
+        viewportRight.toFixed(2),
         start.toFixed(3),
         end.toFixed(3),
         power.toFixed(3),
@@ -1370,7 +1386,9 @@ struct Settings {
         fadeStart: start,
         fadeEnd: end,
         fadePower: power,
-        fadeStrength: strength
+        fadeStrength: strength,
+        viewportLeft,
+        viewportRight
       });
       const imageData = new ImageData(row, canvasWidth, 1);
       this._ctx.putImageData(imageData, 0, 0);
@@ -1457,6 +1475,7 @@ struct Settings {
       this._viewH = 0;
       this._videoW = 0;
       this._videoH = 0;
+      this._padCss = 0;
       this._onRefresh = () => this.refresh();
       this._onSeeked = () => this._handleSeeked();
       this._onLoop = (now) => this._loop(now);
@@ -1568,6 +1587,9 @@ struct Settings {
             ready: true,
             content: this._haloCompositorRect(),
             surface: this._source.getBoundingClientRect(),
+            viewW: this._viewW,
+            viewH: this._viewH,
+            padCss: this._padCss,
             blur: this._config.blur,
             saturation: this._config.saturation,
             brightness: this._config.brightness,
@@ -1688,11 +1710,14 @@ struct Settings {
     _updateFadeMask() {
       if (!this._viewW || !this._viewH || !this._videoW || !this._videoH) return;
       const cw = this._canvas.width;
-      const bw = this._videoW * cw / this._viewW;
+      const totalW = this._viewW + 2 * this._padCss;
+      const scaleX = cw / Math.max(1, totalW);
+      const viewportLeft = this._padCss * scaleX;
+      const viewportRight = (this._padCss + this._viewW) * scaleX;
       const actual = this._isGPU ? this._gpuContentRect() : null;
-      const leftEdge = actual ? actual.left * cw / this._viewW : (cw - bw) / 2;
-      const rightEdge = actual ? actual.right * cw / this._viewW : (cw + bw) / 2;
-      this._fadeMask.update(cw, leftEdge, rightEdge, this._config);
+      const leftEdge = actual ? (this._padCss + actual.left) * scaleX : (this._padCss + (this._viewW - this._videoW) / 2) * scaleX;
+      const rightEdge = actual ? (this._padCss + actual.right) * scaleX : (this._padCss + (this._viewW + this._videoW) / 2) * scaleX;
+      this._fadeMask.update(cw, leftEdge, rightEdge, this._config, viewportLeft, viewportRight);
     }
     resize() {
       const inW = this._inputWidth();
@@ -1718,16 +1743,27 @@ struct Settings {
         });
         this._updateHtml5VideoBoundary();
       }
-      const cw = Math.max(1, Math.round(this._viewW * this._config.resolution));
-      const ch = Math.max(1, Math.round(this._viewH * this._config.resolution));
+      const blurPx = this._videoH * (this._config.blur / 100) * 0.16;
+      this._padCss = blurPx > 0.01 ? Math.min(200, Math.ceil(blurPx * 2.5)) : 0;
+      const totalW = this._viewW + 2 * this._padCss;
+      const totalH = this._viewH + 2 * this._padCss;
+      const cw = Math.max(1, Math.round(totalW * this._config.resolution));
+      const ch = Math.max(1, Math.round(totalH * this._config.resolution));
       if (this._canvas.width !== cw || this._canvas.height !== ch) {
         this._canvas.width = cw;
         this._canvas.height = ch;
       }
       this._updateFadeMask();
       if (!this._isGPU) {
-        const blurPx = this._videoH * (this._config.blur / 100) * 0.16;
-        this._canvas.style.filter = `blur(${blurPx.toFixed(2)}px) saturate(${this._config.saturation}) brightness(${this._config.brightness})`;
+        Object.assign(this._canvas.style, {
+          left: `${-this._padCss}px`,
+          top: `${-this._padCss}px`,
+          right: "auto",
+          bottom: "auto",
+          width: `${totalW}px`,
+          height: `${totalH}px`,
+          filter: `blur(${blurPx.toFixed(2)}px) saturate(${this._config.saturation}) brightness(${this._config.brightness})`
+        });
       }
       this._lastDrawKey = "";
     }
@@ -1866,11 +1902,15 @@ struct Settings {
         }
         const cw = this._canvas.width;
         const ch = this._canvas.height;
-        const boxW = this._videoW * cw / this._viewW;
-        const boxH = this._videoH * ch / this._viewH;
+        const totalW = this._viewW + 2 * this._padCss;
+        const totalH = this._viewH + 2 * this._padCss;
+        const scaleX = cw / Math.max(1, totalW);
+        const scaleY = ch / Math.max(1, totalH);
+        const boxW = this._videoW * scaleX;
+        const boxH = this._videoH * scaleY;
         const actualBox = this._isGPU ? this._gpuContentRect() : null;
-        const cx = actualBox ? (actualBox.left + actualBox.width / 2) * cw / this._viewW : cw / 2;
-        const cy = actualBox ? (actualBox.top + actualBox.height / 2) * ch / this._viewH : ch / 2;
+        const cx = actualBox ? (this._padCss + actualBox.left + actualBox.width / 2) * scaleX : cw / 2;
+        const cy = actualBox ? (this._padCss + actualBox.top + actualBox.height / 2) * scaleY : ch / 2;
         const drawKey = [
           newSequence,
           cropKey,
@@ -1896,7 +1936,7 @@ struct Settings {
           this._ctx.fillStyle = "#050505";
           this._ctx.fillRect(0, 0, cw, ch);
         }
-        const needed = Math.max(this._viewW / this._videoW, this._viewH / this._videoH);
+        const needed = Math.max(totalW / this._videoW, totalH / this._videoH);
         const maxScale = 1 + (needed - 1) * (1 + this._config.spread / 400);
         const count = Math.min(MAX_ZOOM_LAYERS, Math.ceil((maxScale - 1) / this._config.step));
         for (let i = count; i >= 0; i--) {

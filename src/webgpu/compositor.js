@@ -24,6 +24,8 @@ export class WebGpuCompositor {
 
     this._width = 0;
     this._height = 0;
+    this._scratchWidth = 0;
+    this._scratchHeight = 0;
     this._format = '';
     this._lastUploadAt = -Infinity;
     this._lastUploadedVersion = -1;
@@ -51,13 +53,15 @@ export class WebGpuCompositor {
     this._status = 'Source Ambilight connectée';
   }
 
-  _ensureResources(targetFormat, width, height) {
+  _ensureResources(targetFormat, width, height, scratchWidth, scratchHeight) {
     if (
       this._pipeline &&
       this._texture &&
       this._format === targetFormat &&
       this._width === width &&
-      this._height === height
+      this._height === height &&
+      this._scratchWidth === scratchWidth &&
+      this._scratchHeight === scratchHeight
     ) {
       return;
     }
@@ -66,10 +70,12 @@ export class WebGpuCompositor {
     this._format = targetFormat;
     this._width = width;
     this._height = height;
+    this._scratchWidth = scratchWidth;
+    this._scratchHeight = scratchHeight;
 
     this._scratchCanvas = document.createElement('canvas');
-    this._scratchCanvas.width = width;
-    this._scratchCanvas.height = height;
+    this._scratchCanvas.width = scratchWidth;
+    this._scratchCanvas.height = scratchHeight;
     this._scratchCtx = this._scratchCanvas.getContext('2d', { alpha: true });
     if (!this._scratchCtx) {
       throw new Error('Canvas de composition indisponible');
@@ -144,6 +150,8 @@ export class WebGpuCompositor {
     this._scratchCtx = null;
     this._width = 0;
     this._height = 0;
+    this._scratchWidth = 0;
+    this._scratchHeight = 0;
   }
 
   composite(now) {
@@ -177,15 +185,24 @@ export class WebGpuCompositor {
 
       const format = this._context.getConfiguration()?.format;
       if (!format) return;
-      const scale = Math.min(1, MAX_TRANSFER_WIDTH / Math.max(1, this._ambientCanvas.width));
-      const width = Math.max(1, Math.round(this._ambientCanvas.width * scale));
-      const height = Math.max(1, Math.round(this._ambientCanvas.height * scale));
-      this._ensureResources(format, width, height);
+
+      const viewW = Math.max(1, geometry.viewW || surface.width);
+      const viewH = Math.max(1, geometry.viewH || surface.height);
+      const padCss = Math.max(0, geometry.padCss || 0);
+      const scale = Math.min(1, MAX_TRANSFER_WIDTH / viewW);
+      const width = Math.max(1, Math.round(viewW * scale));
+      const height = Math.max(1, Math.round(viewH * scale));
+      const padPx = Math.round(padCss * scale);
+      const scratchWidth = width + 2 * padPx;
+      const scratchHeight = height + 2 * padPx;
+      this._ensureResources(format, width, height, scratchWidth, scratchHeight);
 
       const fps = clamp(Number(geometry.fps) || 30, 10, 60);
       const cssBlur = rect.height * ((geometry.blur || 0) / 100) * 0.16;
       const scaledBlur = Math.max(0, (cssBlur * width) / Math.max(1, surface.width));
-      const filterKey = `${scaledBlur.toFixed(2)}:${geometry.saturation}:${geometry.brightness}:${width}x${height}`;
+      const filterKey =
+        `${scaledBlur.toFixed(2)}:${geometry.saturation}:${geometry.brightness}:` +
+        `${width}x${height}:${padPx}`;
       const version = geometry.haloVersion ?? 0;
 
       const needsFirstUpload = this._lastUploadedVersion < 0;
@@ -197,15 +214,15 @@ export class WebGpuCompositor {
         this._lastUploadedVersion = version;
         this._lastFilterKey = filterKey;
 
-        this._scratchCtx.clearRect(0, 0, width, height);
+        this._scratchCtx.clearRect(0, 0, scratchWidth, scratchHeight);
         this._scratchCtx.filter =
           `blur(${scaledBlur.toFixed(2)}px) ` +
           `saturate(${geometry.saturation}) brightness(${geometry.brightness})`;
-        this._scratchCtx.drawImage(this._ambientCanvas, 0, 0, width, height);
+        this._scratchCtx.drawImage(this._ambientCanvas, 0, 0, scratchWidth, scratchHeight);
         this._scratchCtx.filter = 'none';
 
         this._queue.copyExternalImageToTexture(
-          { source: this._scratchCanvas },
+          { source: this._scratchCanvas, origin: { x: padPx, y: padPx } },
           { texture: this._texture, premultipliedAlpha: false },
           [width, height]
         );

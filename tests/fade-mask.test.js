@@ -61,4 +61,21 @@ describe('computeHorizontalFadeRow', () => {
     const midRightAlpha = row[160 * 4 + 3];
     assert.ok(Math.abs(midLeftAlpha - midRightAlpha) <= 10);
   });
+
+  it('ne fonce pas l overscan quand la video occupe toute la largeur', () => {
+    const pad = 40;
+    const width = 200 + 2 * pad;
+    const row = computeHorizontalFadeRow(width, pad, width - pad, {
+      fadeStart: 0,
+      fadeEnd: 1,
+      fadePower: 0.15,
+      fadeStrength: 1,
+      viewportLeft: pad,
+      viewportRight: width - pad
+    });
+
+    for (let x = 0; x < width; x++) {
+      assert.equal(row[x * 4 + 3], 255);
+    }
+  });
 });
